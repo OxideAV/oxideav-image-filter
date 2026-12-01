@@ -156,6 +156,16 @@ pub(crate) enum RowSource<'a> {
     },
     /// A plane already held as `f32`.
     Floats(&'a Samples),
+    /// A point-sampled view of a plane in its storage: row `y` is
+    /// source row `rows[y]`, position `x` the source position at byte
+    /// offset `cols[x]`.
+    Picked {
+        plane: &'a VideoPlane,
+        kind: SampleKind,
+        position_bytes: usize,
+        cols: Vec<usize>,
+        rows: Vec<usize>,
+    },
 }
 
 impl RowSource<'_> {
@@ -190,6 +200,36 @@ impl RowSource<'_> {
             RowSource::Floats(s) => {
                 let n = s.w * s.ch;
                 dst.copy_from_slice(&s.data[y * n..(y + 1) * n]);
+            }
+            RowSource::Picked {
+                plane,
+                kind,
+                position_bytes,
+                cols,
+                rows,
+            } => {
+                let row = &plane.data[rows[y] * plane.stride..];
+                let ch = (position_bytes / kind.bytes()).max(1);
+                for (px, &c) in dst.chunks_exact_mut(ch).zip(cols) {
+                    let bytes = &row[c..c + position_bytes];
+                    match kind {
+                        SampleKind::U8 => {
+                            for (d, &b) in px.iter_mut().zip(bytes) {
+                                *d = b as f32;
+                            }
+                        }
+                        SampleKind::U16 { .. } => {
+                            for (d, c) in px.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                                *d = u16::from_le_bytes(*c) as f32;
+                            }
+                        }
+                        SampleKind::F32 => {
+                            for (d, c) in px.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                                *d = f32::from_le_bytes(*c);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

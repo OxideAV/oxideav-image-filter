@@ -22,7 +22,7 @@
 
 use oxideav_core::{Error, PixelFormat, VideoFrame, VideoPlane};
 
-use crate::{PixelFilter, VideoStreamParams, deep, layout};
+use crate::{PixelFilter, VideoStreamParams, layout};
 
 /// Point-sample to `width × height`.
 #[non_exhaustive]
@@ -158,22 +158,6 @@ impl PixelFilter for Sample {
     }
 }
 
-/// `(first source index, weights)` of each output index along one axis.
-fn box_weights(src: u32, out: u32) -> Vec<(usize, Vec<f64>)> {
-    let scale = src as f64 / out as f64;
-    (0..out)
-        .map(|x| {
-            let (a, b) = (x as f64 * scale, (x + 1) as f64 * scale);
-            let first = a.floor() as usize;
-            let last = ((b.ceil() as usize).max(first + 1)).min(src as usize);
-            let w = (first..last)
-                .map(|i| (b.min(i as f64 + 1.0) - a.max(i as f64)).max(0.0) / scale)
-                .collect();
-            (first, w)
-        })
-        .collect()
-}
-
 /// Box-average to `width × height`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,8 +179,10 @@ impl Scale {
 }
 
 impl PixelFilter for Scale {
+    /// Every layout whose samples are magnitudes, each plane on its own
+    /// grid.
     fn accepted_formats(&self) -> &'static [PixelFormat] {
-        layout::PACKED_8BIT_DEEP
+        layout::BYTE_ADDRESSABLE_SAMPLED
     }
 
     fn apply_pixels(
@@ -204,57 +190,7 @@ impl PixelFilter for Scale {
         input: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
-        deep::run_any(input, params, |img| {
-            let (sw, sh, ch) = (img.width(), img.height(), img.channels());
-            let alpha = ch == 4;
-            let (w, h) = (self.width, self.height);
-            let xs = box_weights(sw, w);
-            let ys = box_weights(sh, h);
-            let s = img.samples();
-            // Premultiplied accumulation when there is alpha.
-            let at = |x: usize, y: usize, c: usize| -> f64 {
-                let px = &s[(y * sw as usize + x) * ch..][..ch];
-                if alpha && c < 3 {
-                    px[c] as f64 * px[3] as f64
-                } else {
-                    px[c] as f64
-                }
-            };
-            // Horizontal pass into a `w × sh` buffer.
-            let mut mid = vec![0.0f64; w as usize * sh as usize * ch];
-            for y in 0..sh as usize {
-                for (x, (first, wts)) in xs.iter().enumerate() {
-                    for c in 0..ch {
-                        mid[(y * w as usize + x) * ch + c] = wts
-                            .iter()
-                            .enumerate()
-                            .map(|(k, wt)| wt * at(first + k, y, c))
-                            .sum();
-                    }
-                }
-            }
-            let mut out = deep::FloatImage::new(w, h, ch);
-            for (y, (first, wts)) in ys.iter().enumerate() {
-                for x in 0..w as usize {
-                    let mut acc = [0.0f64; 4];
-                    for (k, wt) in wts.iter().enumerate() {
-                        let row = &mid[((first + k) * w as usize + x) * ch..][..ch];
-                        for c in 0..ch {
-                            acc[c] += wt * row[c];
-                        }
-                    }
-                    let px = out.pixel_mut(x as u32, y as u32);
-                    for c in 0..ch {
-                        px[c] = if alpha && c < 3 {
-                            if acc[3] > 0.0 { acc[c] / acc[3] } else { 0.0 }
-                        } else {
-                            acc[c]
-                        } as f32;
-                    }
-                }
-            }
-            Ok(out)
-        })
+        crate::resize::box_average(input, params, self.width, self.height)
     }
 }
 
@@ -287,8 +223,5 @@ mod tests {
             Sample::new(3, 3).with_offset(0.25, 2.0).offset(),
             (0.25, 1.0)
         );
-        let w = box_weights(4, 9);
-        assert_eq!(w[2].0, 0);
-        assert!((w[2].1[0] - 0.25).abs() < 1e-12 && (w[2].1[1] - 0.75).abs() < 1e-12);
     }
 }
