@@ -24,7 +24,7 @@
 //! keeps, per axis, the smaller of the computed and the original
 //! dimension; [`ResizeCondition::EnlargeOnly`] the larger. A percentage
 //! request ignores the condition. These rules were measured on a
-//! black-box resizer's geometry argument (192 request × extent cases,
+//! black-box resizer's geometry argument (111 request × extent cases,
 //! `tests/resize_modes.rs` holds them tool-free); the one deliberate
 //! difference is the floor of 1 where that tool reports an error for a
 //! dimension that rounds to 0.

@@ -712,18 +712,25 @@ impl Rows for Mesh<'_> {
             let c = &bottom[x0 * ch..x0 * ch + ch];
             let d = &bottom[x1 * ch..x1 * ch + ch];
             let along_ad = (luma(a) - luma(d)).abs() < (luma(b) - luma(c)).abs();
-            let plane = |a: f32, b: f32, c: f32, d: f32| -> f32 {
-                if along_ad {
-                    if u >= v {
-                        a + (b - a) * u + (d - b) * v
-                    } else {
-                        a + (c - a) * v + (d - c) * u
-                    }
-                } else if u + v <= 1.0 {
-                    a + (b - a) * u + (c - a) * v
+            // The plane through the triangle's corners, as one weight
+            // per corner (the fourth corner's is zero):
+            //   a–d split, u ≥ v:  a + (b − a)u + (d − b)v
+            //   a–d split, u < v:  a + (c − a)v + (d − c)u
+            //   b–c split, u + v ≤ 1:  a + (b − a)u + (c − a)v
+            //   b–c split, else:   d + (c − d)(1 − u) + (b − d)(1 − v)
+            let k: [f32; 4] = if along_ad {
+                if u >= v {
+                    [1.0 - u, u - v, 0.0, v]
                 } else {
-                    d + (c - d) * (1.0 - u) + (b - d) * (1.0 - v)
+                    [1.0 - v, 0.0, v - u, u]
                 }
+            } else if u + v <= 1.0 {
+                [1.0 - u - v, u, v, 0.0]
+            } else {
+                [0.0, 1.0 - v, 1.0 - u, u + v - 1.0]
+            };
+            let plane = |a: f32, b: f32, c: f32, d: f32| -> f32 {
+                a * k[0] + b * k[1] + c * k[2] + d * k[3]
             };
             match alpha {
                 None => {

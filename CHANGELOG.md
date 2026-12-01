@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Resize` with a named filter: a source pixel whose centre lies
+  exactly on the kernel's lower edge was counted (and one on the upper
+  edge could be lost to a binary32 rounding of its position). The taps
+  of output centre `b` are now the pixels `⌊b − r + ½⌋ ≤ i < ⌊b + r +
+  ½⌋`, positions in binary64 — measured tap for tap on 28 extent pairs.
+  Visible on the `Box` filter at ratios such as 3 : 2, where every
+  third pixel was averaged into two outputs (52 dB against the
+  validator, now identical).
 - `Composite` on partial alpha: `Difference`, `Exclusion`,
   `LinearDodge`, `LinearLight`, `PegtopLight`, `SoftBurn`, `SoftDodge`,
   `Stamp`, `Freeze`, `Negate` and `Intensity` now fold coverage the way
@@ -26,6 +34,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `Resize`, `Thumbnail`, `Scale`, `AdaptiveResize`: the resampler is a
+  row pipeline from the plane's storage to the output's (no
+  picture-sized float copies), runs the vectorised vertical pass first
+  on reductions, and advances four output positions together in the tap
+  gather. 12 MP → 1 MP serial, `Rgb24`: Lanczos 152 → 28 ms, Mitchell
+  69 → 20, area 31 → 10, bicubic 15 → 8, nearest 4.7 → 1.8; `Scale` on
+  `Rgb48Le` 107 → 8.5. Enlargements are bit-identical to before;
+  reductions differ in the last place of a binary32 sum (under 0.1 % of
+  8-bit codes, one code at most). `benches/resize.rs` and the README
+  table cover every kernel class at 8 bits, 16 bits and float.
 - Hilbert-curve dither: the fading error sum is a running value (about
   2× at 1 MP: 15.5 → 29 MP/s).
 - `PaletteQuantize` / `Palette::adaptive`: colours binned in an
@@ -48,6 +66,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ResizeGeometry`: output-extent rules — fit, fill, exact, one side,
+  percentages, pixel count, shrink-only / enlarge-only, and the compact
+  text form (`"800x600>"`, `"50%"`, `"256x256^"`, `"10000@"`) — with
+  the measured rounding (halves up, at least 1). `Resize::for_geometry`,
+  `Thumbnail::for_geometry`, `AdaptiveResize::for_geometry`; every
+  resizing pipeline filter takes `"geometry"`.
+- `Thumbnail` (`thumbnail`): staged reduction — point-sample to 4× the
+  target from 5 : 1, box-filter to 2× from 3 : 1, then `LanczosSharp`.
+- `AdaptiveResize` (`adaptive-resize`): mesh interpolation on the
+  triangle split of each 2 × 2 cell along its flatter diagonal, colour
+  weighted by coverage; 8-bit, 16-bit and float in their own storage.
+- `Sample::with_offset`: where inside the output pixel the source is
+  read (`"offset"` in the `sample` pipeline filter). `Sample` takes
+  every byte-addressable layout, planar ones on their own grids.
+- `Scale` takes every byte-addressable sampled layout natively (planar
+  YUV, 10–16-bit words) and runs under the thread budget; `sample` and
+  `scale` are pipeline filters.
+- 16-bit and float paths for `Sketch`, `Toon`, `Comic`, `HoughLines`
+  and `HoughCircles`: 186 of 188 catalogued filters take deep pictures
+  (the two others are defined on 8-bit storage).
+- `tests/magick_resize.rs`: all 31 named filters against the validator
+  on integer and odd ratios in both directions at 8 and 16 bits (every
+  case ≥ 73 dB at 8 bits, ≥ 94 dB at 16; README table), the thumbnail
+  stages and the adaptive resize. `tests/resize_modes.rs`: 111 measured
+  extent rows, the stage structure, the mesh, the sample offsets and
+  thread-budget identity, without the tool.
 - 16-bit and float paths for `Crystallize` (cell means at the
   picture's precision), `FloodFill` (one generic scan-line fill for
   bytes and floats; tolerance and fill colour on the 8-bit scale),
@@ -88,7 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `clahe`, `adaptive-blur`, `adaptive-sharpen`, `selective-blur`,
   `enhance`, `wavelet-denoise`, `mean-shift`, `segment`, `polaroid`,
   `morphology`, `skeleton`, `fx`, `rotational-blur`.
-- README: an operation-coverage table for the Imagick requests.
+- README: an operation-coverage table for the requested operations.
 - Dither engine (`diffusion`): `DitherMethod` — threshold maps, error
   diffusion through any `DiffusionStencil` (the tabulated kernels, taps,
   or rows) in raster or serpentine order, and error diffusion along a

@@ -124,34 +124,89 @@ let half = Resize::new(params.width / 2, params.height / 2)
   `k(0) = 2/3`, so it *approximates* rather than interpolates the
   samples. Same anti-aliasing separable driver.
 
-- **`Filter(ResampleFilter)`** — ImageMagick's named filter set, the
-  `-filter` list: `Point`, `Box`, `Triangle`, `Hermite`, `Quadratic`,
-  `Cubic` / `Spline`, `Catrom`, `Mitchell`, `CubicSpline`, `Lagrange`,
-  the windowed sincs `Hann`, `Hamming`, `Blackman`, `Welch`, `Parzen`,
+- **`Filter(ResampleFilter)`** — the filter set users select by name:
+  `Point`, `Box`, `Triangle`, `Hermite`, `Quadratic`, `Cubic` /
+  `Spline`, `Catrom`, `Mitchell`, `CubicSpline`, `Lagrange`, the
+  windowed sincs `Hann`, `Hamming`, `Blackman`, `Welch`, `Parzen`,
   `Bohman`, `Bartlett`, `Kaiser` (β 6.5), `Cosine`, `Sinc` / `SincFast`,
   `Lanczos` / `LanczosSharp` / `Lanczos2` / `Lanczos2Sharp` /
   `LanczosRadius`, `Gaussian` (σ 0.5), `Robidoux`, `RobidouxSharp` and
   `Jinc`. Each is a weighting function with a support radius, optionally
   multiplied by a window over that support; `Resize::with_filter_options`
-  carries the expert defines (`blur`, `support` / `lobes`, `window`,
-  `sigma`, `b` / `c`, the Kaiser β). The shrink rule widens the kernel by
-  the scale, taps outside the picture are dropped and the rest
-  renormalised — the rule `magick` follows. Every filter was fixed
-  against the `magick` binary (7.1.2 Q16-HDRI): a one-pixel impulse
-  enlarged eight times gives the kernel sampled every eighth of a pixel,
-  and `tests/fixtures/magick_impulse.txt` holds those responses (plus the
-  edge and shrink cases and the expert defines) for the fixture test to
-  reproduce within `2e-5`; with `magick` on the path the live test
-  resizes `rose:` through all 31 filters at 8 and 16 bits and holds
-  PSNR ≥ 45 dB (measured: identical to the last code on most).
+  carries the expert settings (`blur`, `support` / `lobes`, `window`,
+  `sigma`, `b` / `c`, the Kaiser β).
+
+How a kernel becomes taps. In continuous source coordinates output
+index `k` is centred on `b = (k + ½)·S/D`. On a reduction the kernel is
+stretched by the reduction factor `f = S/D`, so it also is the
+anti-alias low-pass; on an enlargement it keeps its width. The taps are
+the pixels `⌊b − r·f + ½⌋ ≤ i < ⌊b + r·f + ½⌋` (`r` the support): a pixel
+centre exactly on the kernel's upper edge counts, one exactly on its
+lower edge does not, so a box of `n + ½` pixels — a 3 : 2 reduction —
+splits the source into disjoint runs instead of counting the shared
+pixel twice. Taps outside the picture are dropped and the rest
+renormalised, so a flat field always reproduces. Positions are binary64,
+weights and sums binary32.
+
+**Validation, per kernel.** Every filter was fixed against the `magick`
+binary (7.1.2 Q16-HDRI), black-box. A one-pixel impulse enlarged eight
+times gives the kernel sampled every eighth of a pixel:
+`tests/fixtures/magick_impulse.txt` holds those responses (plus the edge
+and reduction cases and the expert settings — 133 cases) and the fixture
+test reproduces them within `2e-5` without the tool. With `magick` on the
+path, `tests/magick_resize.rs` resizes a 600 × 450 test card (ramps, a
+zone plate, hard edges, noise) through all 31 filters by ½, ⅓, ⅕, 0.37×,
+0.7× (reductions) and 2×, 3×, 1.37× (enlargements) at 8 and 16 bits and
+holds every case to PSNR ≥ 45 dB — the worst case per filter, in dB
+("identical": every sample equal):
+
+| filter | 8-bit, reduce | 8-bit, enlarge | 16-bit, reduce | 16-bit, enlarge |
+|---|---:|---:|---:|---:|
+| `Point` | identical | identical | identical | identical |
+| `Box` | identical | identical | identical | identical |
+| `Triangle` | 98.1 | 100.4 | 117.6 | 124.8 |
+| `Hermite` | 98.6 | 100.0 | 120.9 | 123.1 |
+| `Quadratic` | 101.1 | 85.0 | 122.3 | 123.8 |
+| `Cubic` | 90.2 | 92.7 | 117.5 | 121.5 |
+| `Catrom` | 93.2 | 94.9 | 117.2 | 118.3 |
+| `Mitchell` | 90.2 | 82.2 | 116.3 | 118.2 |
+| `Spline` | 90.2 | 92.7 | 117.5 | 121.5 |
+| `CubicSpline` | 93.2 | 94.0 | 119.3 | 118.8 |
+| `Lagrange` | 93.8 | 97.2 | 122.1 | 119.4 |
+| `Hann` | 88.5 | 96.2 | 114.6 | 120.9 |
+| `Hamming` | 91.2 | 95.6 | 117.4 | 120.1 |
+| `Blackman` | 93.2 | 94.5 | 116.2 | 118.3 |
+| `Gaussian` | 73.4 | 98.8 | 94.3 | 122.5 |
+| `Welch` | 90.2 | 97.9 | 116.5 | 121.4 |
+| `Parzen` | 90.7 | 96.8 | 119.1 | 120.1 |
+| `Bohman` | 90.7 | 96.7 | 117.8 | 121.2 |
+| `Bartlett` | 90.7 | 96.9 | 116.2 | 121.1 |
+| `Kaiser` | 91.7 | 96.7 | 117.8 | 120.8 |
+| `Cosine` | 93.7 | 95.4 | 118.6 | 118.4 |
+| `Sinc` | 90.2 | 95.5 | 117.1 | 120.6 |
+| `SincFast` | 90.2 | 95.5 | 117.0 | 120.5 |
+| `Lanczos` | 92.6 | 96.2 | 118.8 | 121.4 |
+| `LanczosSharp` | 94.7 | 96.3 | 118.4 | 120.7 |
+| `Lanczos2` | 93.2 | 98.8 | 118.8 | 122.1 |
+| `Lanczos2Sharp` | 96.4 | 98.2 | 121.5 | 121.8 |
+| `LanczosRadius` | 92.6 | 96.2 | 118.8 | 121.4 |
+| `Robidoux` | 94.6 | 95.0 | 119.4 | 118.6 |
+| `RobidouxSharp` | 91.6 | 93.4 | 117.0 | 116.8 |
+| `Jinc` | 98.1 | 96.7 | 118.4 | 121.8 |
+
+At 8 bits a figure above 80 dB is a few samples in a million one code
+apart; at 16 bits the residue is the binary32 working precision against
+the validator's binary64. `Gaussian` reductions sit lowest (73 / 94 dB):
+its weight at the support edge is not zero (`exp(−8)`), so the last tap
+is in or out by the rounding of its position. Nothing differs by
+design.
 
 A packed layout with alpha (`Rgba`, `Bgra`, `Argb`, `Abgr`, `Ya8`,
 `Ya16Le`, `Rgba64Le`, `RgbaF32Le`) averages its colour weighted by
 coverage, so a transparent pixel's colour does not fringe its
 neighbours; an output pixel no coverage reaches keeps the plain average,
 and an opaque picture is untouched by the rule. Both passes of the
-separable resampler and the bilinear / bicubic path run under the thread
-budget. `tests/depth_analytic.rs` reproduces the `BC(B, C)` cubic as the
+separable resampler and the bilinear path run under the thread budget. `tests/depth_analytic.rs` reproduces the `BC(B, C)` cubic as the
 impulse response of `Mitchell`, `Catrom`, `Cubic`, `Robidoux`, a custom
 `(B, C)` and `BSpline` at 8 bits, 16 bits and float.
 
@@ -189,9 +244,99 @@ selects the kernel via `"interpolation"`: `nearest` / `bilinear` /
 `bicubic` (aliases `cubic`, `catmull-rom`) / `area` (aliases `box`,
 `average`) / `lanczos` (3-lobe; also `lanczos2` / `lanczos3`) /
 `mitchell` (alias `mitchell-netravali`) / `b-spline` (aliases `bspline`,
-`cubic-b-spline`) / any ImageMagick filter name (`robidoux`, `hann`,
+`cubic-b-spline`) / any named filter (`robidoux`, `hann`,
 `lanczos-sharp`, …; or `"filter"` outright), with the expert defines as
 `blur`, `support`, `lobes`, `window`, `sigma`, `b`, `c`, `kaiser_beta`.
+The extent is `width` + `height`, or a `geometry` request (below)
+resolved against the input port.
+
+### Resize operations and output extent
+
+Four more reconstructions, each a filter of its own (pipeline names
+`thumbnail`, `scale`, `sample`, `adaptive-resize`):
+
+- **`Thumbnail`** — fast reduction for previews, in stages so the cost
+  of the final pass does not grow with the source: with both reduction
+  factors at least 5 the source is point-sampled to four times the
+  target; with both at least 3 it is box-filtered to twice the target;
+  then `LanczosSharp`. Below 3 : 1, and on enlargement, it is a plain
+  `LanczosSharp` resize. Stage thresholds, extents and the final kernel
+  were measured black-box (impulse responses; 600 × 600 noise reduced
+  2.5 : 1 … 49 : 1 with equal and unequal factors); the stages pass each
+  other unrounded samples. Live against `magick -thumbnail`, 8 and 16
+  bits, opaque and with alpha, eleven extents: identical on most,
+  ≥ 83 dB on all. The output keeps the input's depth.
+- **`Scale`** — the exact box average in both directions: output pixel
+  `k` covers the source interval `[k·S/D, (k + 1)·S/D)` and is the mean
+  of the pixels it overlaps, weighted by overlap (an enlargement repeats
+  pixels and blends only across their boundaries). Within one 8-bit
+  code of `magick -scale`.
+- **`Sample`** — point sampling, no filtering: output index `k` copies
+  source index `⌈(k + o)·S/D⌉ − 1`, `o` the position inside the output
+  pixel at which the source is read (`with_offset(x, y)`; ½, the centre,
+  by default; a read exactly on a pixel boundary takes the lower pixel).
+  Bit-exact against `magick -sample` and its `sample:offset` setting at
+  offsets 0, ¼, ½, ¾ and 1.
+- **`AdaptiveResize`** — mesh interpolation with no widening on
+  reduction: each output pixel reads the source at its centre; the four
+  pixels around that point are split into two triangles along the
+  diagonal whose ends are closer in Rec. 709 luma, and every channel is
+  the plane through the triangle's three corners. An edge along either
+  diagonal is not smeared across it. On opaque pictures it reproduces
+  `magick -adaptive-resize` (random float pictures to `1e-7`; the test
+  card ≥ 68 dB at 8 bits, where a few diagonal ties fall the other way).
+  **By design it differs with partial alpha:** colour is interpolated
+  weighted by coverage and divided by the interpolated alpha, where the
+  validator divides the unweighted interpolated colour by alpha (a
+  constant grey 0.5 at alpha 0.2 comes back from it as 2.5).
+
+| filter | layouts taken natively | 8-bit | 16-bit | float | alpha |
+|---|---|---|---|---|---|
+| `Resize`, averaging kernels | every byte-addressable layout but `Pal8` (65), each plane on its own grid | yes | yes (words, 10–16 bits) | yes, unclamped | colour weighted by coverage on the packed layouts |
+| `Resize` nearest, `Sample` | every byte-addressable layout (66), positions copied in their storage | yes | yes | yes | copied |
+| `Thumbnail`, `Scale` | as `Resize` with an averaging kernel | yes | yes | yes, unclamped | weighted by coverage |
+| `AdaptiveResize` | packed grey, grey + alpha, RGB and RGBA at 8 bits, 16 bits and float (`Gray8`, `Ya8`, `Rgb24`, `Rgba`, `Gray16Le`, `Ya16Le`, `Rgb48Le`, `Rgba64Le`, `GrayF32Le`, `RgbF32Le`, `RgbaF32Le`); other layouts through the packed-RGB / float hops | yes | yes | yes, unclamped | weighted by coverage |
+
+Output depth is always the input's. Float samples outside `[0, 1]` pass
+through every one of these unclamped; integer results are rounded once,
+at the end, and clamped to the storage's range (a kernel with negative
+lobes can overshoot it).
+
+**Output extent.** `ResizeGeometry` resolves a request against a
+picture's extent; `Resize::for_geometry`, `Thumbnail::for_geometry` and
+`AdaptiveResize::for_geometry` take one, and so does every resizing
+pipeline filter as `"geometry"`:
+
+| request | text | rule (`s_w = W / w`, `s_h = H / h`) |
+|---|---|---|
+| `fit(W, H)` | `WxH` | scale both axes by `min(s_w, s_h)`: the largest same-shape picture inside the box |
+| `width(W)` / `height(H)` | `W` / `xH` | scale by the given side |
+| `fill(W, H)` | `WxH^` | scale by `max(s_w, s_h)`: the smallest same-shape picture covering the box (one side given: both equal it) |
+| `exact(W, H)` | `WxH!` | `W × H`; a missing side keeps the picture's |
+| `percent(x, y)` | `N%`, `X%xY%` | each axis by its percentage |
+| `area(A)` | `A@` | both axes by `√(A / (w·h))` |
+| `with_condition(ShrinkOnly)` | `>` | per axis, the smaller of the result and the original |
+| `with_condition(EnlargeOnly)` | `<` | per axis, the larger |
+
+A computed dimension is rounded to the nearest integer, halves up, and
+is at least 1 (the one deliberate difference: the validator reports an
+error for a dimension that rounds to 0). A percentage ignores the
+shrink / enlarge condition. `tests/resize_modes.rs` holds 111 measured
+`request × extent → extent` rows, tool-free.
+
+```rust
+use oxideav_image_filter::{Resize, ResampleFilter, ResizeGeometry, Thumbnail};
+
+// The largest picture of the same shape inside 800 × 600, never enlarged.
+let g = ResizeGeometry::parse("800x600>").unwrap();
+assert_eq!(g.resolve(4000, 3000), (800, 600));
+assert_eq!(g.resolve(640, 480), (640, 480));
+let resize = Resize::for_geometry(&g, 4000, 3000).with_filter(ResampleFilter::Lanczos);
+assert_eq!(resize.target(), (800, 600));
+// A square preview that covers 256 × 256.
+let t = Thumbnail::for_geometry(&ResizeGeometry::fill(256, 256), 4000, 3000);
+assert_eq!((t.width, t.height), (341, 256));
+```
 
 ### Geometric
 
@@ -1253,7 +1398,7 @@ manually with repeated `.apply()` calls, or feed them through
 
 ## Requested-operation coverage
 
-The operations asked for in the Imagick requests, item by item. "Exact"
+The operations asked for in the feature requests, item by item. "Exact"
 means bit-exact (or within one 8-bit code) against the black-box
 validator binary in the live tests; "own" means the operator is defined
 here by the mathematics stated in its module documentation — aimed at
@@ -1412,7 +1557,7 @@ Also from the `-fx` family of operations: `Fx` (an expression evaluator,
 (magnitude / phase DFT pair), `OrderedDither` (threshold maps with
 per-channel levels, bit-exact) and `Transpose` / `Transverse`.
 
-More of the Imagick surface, each rule measured on `magick` 7.1.2 and
+More operations, each rule measured on `magick` 7.1.2 and
 held by `tests/magick_ops.rs`: the threshold family (`WhiteThreshold`,
 `BlackThreshold`, `RangeThreshold`, `ColorThreshold`,
 `RandomThreshold`), `Splice` / `Chop` with gravity, `Raise`, `Shear`,
@@ -1438,7 +1583,7 @@ which is where the one-code tolerance comes from.
 
 ## Measurement
 
-`measure` is the read-only side of the Imagick surface: `statistics`
+`measure` is the read-only side: `statistics`
 (per-channel and overall min / max / mean / median / standard deviation /
 kurtosis / skewness / entropy, with `identify -verbose`'s conventions —
 sample deviation, excess kurtosis, entropy over the occupied bins),
@@ -1812,7 +1957,90 @@ identical). The remaining cost of the quantiser is the nearest-colour
 search itself (a sorted-axis walk); a k-d tree over the palette is the
 next step.
 
+### Resize, per kernel class and depth
+
+`cargo bench --bench resize` (`benches/resize.rs`): the fastest of 5–7
+calls per cell, best of several runs of each build, on one Apple-silicon
+laptop that a dozen other builds were sharing — single cells move by
+tens of percent between runs, so read the ratios. "Before" is commit
+`8842201`, serial: the resampler as it stood before this round's speed
+work, with this round's tap table and operations (`AdaptiveResize` was
+not yet the mesh interpolation there, so it has no "before").
+The benchmark picture's alpha varies, so the `Rgba*` columns include
+the coverage weighting.
+
+12 MP → 1 MP (4000 × 3000 → 1155 × 866), milliseconds per call: before → after serial (after, 8 threads)
+
+| operation | `Rgb24` | `Rgba` | `Rgb48Le` | `Rgba64Le` | `RgbF32Le` | `RgbaF32Le` |
+|---|---:|---:|---:|---:|---:|---:|
+| `Resize` nearest | 4.7 → 1.8 (0.3) | 5.3 → 2.0 (0.3) | 5.3 → 2.5 (0.5) | 5.6 → 1.9 (0.4) | 5.7 → 2.4 (0.4) | 6.3 → 2.3 (0.5) |
+| `Sample` | 1.7 → 1.7 (1.7) | 1.8 → 2.0 (1.9) | 2.4 → 2.4 (2.4) | 1.8 → 1.7 (1.8) | 2.4 → 2.4 (2.4) | 1.9 → 2.1 (2.0) |
+| `Resize` area | 31 → 10 (1.7) | 45 → 26 (7.5) | 37 → 11 (1.8) | 46 → 29 (8.7) | 34 → 11 (2.2) | 44 → 28 (8.7) |
+| `Scale` | 26 → 9.2 (1.5) | 59 → 23 (7.3) | 107 → 8.5 (1.6) | 61 → 25 (8.6) | 29 → 8.6 (1.9) | 54 → 26 (8.4) |
+| `Resize` `Box` filter | 13 → 8.2 (1.3) | 29 → 21 (7.2) | 15 → 8.1 (1.4) | 26 → 26 (8.5) | 15 → 8.1 (1.7) | 27 → 24 (8.3) |
+| `Resize` bilinear | 5.4 → 4.6 (0.8) | 22 → 16 (6.3) | 6.2 → 5.1 (0.9) | 21 → 16 (7.0) | 6.9 → 5.1 (1.1) | 22 → 17 (7.2) |
+| `Resize` `Triangle` filter | 27 → 12 (2.0) | 36 → 26 (8.0) | 32 → 13 (2.2) | 35 → 30 (9.1) | 29 → 13 (2.4) | 35 → 30 (8.8) |
+| `Resize` bicubic | 15 → 8.2 (1.4) | 28 → 28 (7.4) | 17 → 8.7 (1.5) | 27 → 23 (8.4) | 16 → 8.7 (1.7) | 28 → 26 (8.3) |
+| `Resize` `Mitchell` filter | 69 → 20 (3.6) | 66 → 34 (9.7) | 70 → 21 (3.8) | 62 → 41 (11) | 69 → 21 (3.8) | 63 → 42 (11) |
+| `Resize` `Lanczos` filter (3 lobes) | 152 → 28 (5.0) | 105 → 47 (11) | 125 → 29 (5.2) | 97 → 49 (13) | 121 → 31 (5.3) | 94 → 50 (13) |
+| `Resize` `Kaiser` filter | 208 → 38 (7.7) | 151 → 59 (14) | 186 → 40 (7.7) | 140 → 59 (16) | 174 → 41 (7.6) | 139 → 62 (16) |
+| `Thumbnail` | 53 → 32 (5.4) | 56 → 39 (11) | 52 → 27 (5.5) | 55 → 44 (13) | 48 → 28 (5.6) | 54 → 46 (12) |
+| `AdaptiveResize` | — → 13 (1.8) | — → 14 (2.0) | — → 13 (1.9) | — → 15 (2.1) | — → 13 (2.0) | — → 15 (2.3) |
+
+1 MP → 12 MP (1155 × 866 → 4000 × 3000), milliseconds per call: before → after serial (after, 8 threads)
+
+| operation | `Rgb24` | `Rgba` | `Rgb48Le` | `Rgba64Le` | `RgbF32Le` | `RgbaF32Le` |
+|---|---:|---:|---:|---:|---:|---:|
+| `Resize` nearest | 31 → 19 (2.8) | 29 → 24 (3.1) | 31 → 28 (4.8) | 28 → 18 (3.1) | 27 → 26 (4.2) | 26 → 24 (3.7) |
+| `Sample` | 20 → 20 (20) | 22 → 22 (21) | 26 → 31 (30) | 19 → 18 (19) | 26 → 27 (26) | 22 → 23 (23) |
+| `Resize` area | 31 → 24 (4.1) | 46 → 38 (6.4) | 29 → 23 (3.9) | 44 → 36 (7.0) | 30 → 23 (4.0) | 41 → 32 (6.5) |
+| `Scale` | 40 → 15 (2.8) | 61 → 30 (5.0) | 118 → 14 (2.8) | 62 → 28 (5.8) | 36 → 11 (3.1) | 54 → 26 (5.3) |
+| `Resize` `Box` filter | 13 → 15 (2.7) | 27 → 27 (4.8) | 12 → 14 (2.6) | 27 → 27 (5.3) | 11 → 10 (3.0) | 24 → 23 (5.0) |
+| `Resize` bilinear | 41 → 42 (6.6) | 61 → 60 (10) | 38 → 42 (6.7) | 59 → 58 (11) | 37 → 37 (7.2) | 56 → 54 (9.9) |
+| `Resize` `Triangle` filter | 18 → 19 (3.2) | 32 → 34 (5.7) | 17 → 18 (3.3) | 32 → 31 (6.1) | 16 → 15 (3.7) | 28 → 27 (5.8) |
+| `Resize` bicubic | 29 → 27 (4.6) | 42 → 40 (7.1) | 28 → 26 (4.6) | 40 → 40 (7.8) | 26 → 25 (5.0) | 38 → 35 (7.2) |
+| `Resize` `Mitchell` filter | 28 → 28 (4.8) | 42 → 38 (7.4) | 28 → 26 (4.9) | 41 → 40 (8.1) | 26 → 22 (5.2) | 38 → 35 (7.4) |
+| `Resize` `Lanczos` filter (3 lobes) | 41 → 35 (7.5) | 52 → 49 (9.2) | 40 → 34 (6.6) | 52 → 51 (9.6) | 37 → 31 (7.0) | 48 → 44 (9.2) |
+| `Resize` `Kaiser` filter | 55 → 46 (9.0) | 64 → 60 (12) | 54 → 46 (9.3) | 64 → 60 (13) | 52 → 41 (9.6) | 61 → 51 (12) |
+| `Thumbnail` | 40 → 33 (6.4) | 51 → 49 (9.3) | 40 → 34 (6.3) | 51 → 48 (9.7) | 37 → 32 (7.0) | 48 → 43 (9.2) |
+| `AdaptiveResize` | — → 86 (13) | — → 104 (15) | — → 87 (13) | — → 108 (16) | — → 87 (14) | — → 101 (16) |
+
+What changed. The resampler is a row pipeline: source rows are read
+from the plane's storage, a ring holds the few rows the vertical taps
+reach, and each finished row is rounded straight into the output — no
+picture-sized `f32` copy of the source, no intermediate picture. On a
+reduction the vertical pass (whole rows scaled by one weight: contiguous,
+vectorised) runs first, so the tap gather only sees the output rows; an
+enlargement keeps the horizontal pass first. The gather advances four
+output positions together — each position's sum is a dependent chain of
+additions, four chains in flight run about twice as fast and each keeps
+its own order. Nearest copies positions in their storage; the sRGB
+decoding of integer samples for a linear-light resize is a per-code
+table of the same values. `Scale` went from a binary64 loop over a float
+copy to two tabulated passes in the same pipeline.
+
+Exactness. An enlargement is bit-identical to the previous resampler.
+A reduction sums the same products in the other pass order: the results
+differ in the last place of a binary32 sum, which after rounding to
+8-bit codes is under 0.1 % of samples and never more than one code
+(`resize_stream::tests`, and the per-kernel table above was measured on
+this code). Every operation gives identical bytes at every thread
+budget (`tests/resize_modes.rs`).
+
+Working precision. The pipeline keeps binary32 between the passes at
+every depth instead of a fixed-point path for 8 bits: a 16-bit weight
+times an 8-bit sample needs a 32-bit accumulator, which is the same
+four lanes per 128-bit vector as binary32, so integer arithmetic buys
+no throughput on this hardware, while binary32 gives 8-bit and 16-bit
+pictures one code path whose error is far below half a code
+(integer inputs round-trip exactly through any interpolating kernel at
+1 : 1).
+
 ### Geometric resampling
+
+The distortion engine and the cylindrical resize (the separable
+`Resize` rows of this table predate the pipeline above).
+
 
 Megapixels of input per second (`benches/throughput.rs` with
 `IMF_BENCH_ONLY=resize,distort IMF_BENCH_BEST=1`: the fastest of 7 runs
@@ -1906,8 +2134,8 @@ multiple of 4) on both legs; otherwise a typed `InvalidData`.
 
 | filters | layouts |
 |---|---|
-| `Flip`, `Flop`, `Crop` (and `Shave`), `Roll`, `Rotate` by a quarter turn, `Resize` with `Nearest` | all 66 byte-addressable layouts natively (16-bit words move as words, palette indices with their table, `Nv12` pairs as pairs, `Yuva*` alpha at picture resolution, 4:2:2 / 4:4:0 / 4:1:1 chroma on their own grids) + the 4 others through the hop |
-| `Resize` with an interpolating kernel | the 65 byte-addressable layouts but `Pal8` natively, depth-aware (255 / `2^bits − 1` / float unclamped; chroma on its own grid); `Pal8` through the hop (emits `Rgba`) |
+| `Flip`, `Flop`, `Crop` (and `Shave`), `Roll`, `Rotate` by a quarter turn, `Resize` with `Nearest`, `Sample` | all 66 byte-addressable layouts natively (16-bit words move as words, palette indices with their table, `Nv12` pairs as pairs, `Yuva*` alpha at picture resolution, 4:2:2 / 4:4:0 / 4:1:1 chroma on their own grids) + the 4 others through the hop |
+| `Resize` with an interpolating kernel, `Thumbnail`, `Scale` | the 65 byte-addressable layouts but `Pal8` natively, depth-aware (255 / `2^bits − 1` / float unclamped; chroma on its own grid); `Pal8` through the hop (emits `Rgba`) |
 | the per-plane classics (`Blur`, `Sharpen`, `Unsharp`, `Emboss`, `MotionBlur`, `Negate`, `Gamma`, `Level`, `Equalize`, `Threshold`, the edge detectors, `Statistic`, `Pixelate`, `Canvas`, `Extent`, `Trim`, …) | `Gray8`, `Rgb24`, `Rgba`, `Yuv420P` / `Yuv422P` / `Yuv444P` and the `YuvJ*` trio natively; every other 8-bit layout through the hop |
 | the packed-RGB colour filters (`Sepia`, `Tint`, `Modulate`, the HSL / balance / curve / tone-mapping families, `Kuwahara`, `Swirl`, …) | `Rgb24` / `Rgba` (some `Gray8`) natively; every other 8-bit layout through the hop; `Pal8` through the palette route when pointwise |
 | the mask operators (`DistanceTransform`, `EuclideanDistanceTransform`, `SignedDistanceField`, `VoronoiTransform`, `ProximityFill`, `WeightedDistanceTransform`) | `Gray8` natively; every other 8-bit layout through the hop (luma) |
