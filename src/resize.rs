@@ -12,6 +12,9 @@
 //! packed-RGB hop and emit `Rgba`.
 
 use crate::layout::{self, PlaneGeometry, SampleKind};
+use crate::resize_stream::{
+    Bilinear, Contribs, Prep, RowSource, Rows, Samples, Separable, Transfer, pack_row,
+};
 use crate::{PixelFilter, VideoStreamParams};
 use oxideav_core::{Error, PixelFormat, VideoFrame, VideoPlane};
 
@@ -336,8 +339,46 @@ impl PixelFilter for Resize {
                     ))
                 })?;
             let dst_g = layout::plane_geometry(fmt, idx, new_w, new_h).unwrap_or(src_g);
-            let mut samples = unpack(plane, src_g, kind);
             let (dw, dh) = (dst_g.width as usize, dst_g.height as usize);
+            // The separable kernels run as a row pipeline from the
+            // plane's storage to the output's; the cylindrical and the
+            // staged resize work on the whole plane below.
+            let plane_ch = (src_g.position_bytes / kind.bytes()).max(1);
+            let cylindrical = self.cylindrical
+                && plane_ch <= crate::resample_engine::MAX_CH
+                && self.radial_filter().is_some();
+            if !cylindrical && !self.staged {
+                let src_extent = (src_g.width as usize, src_g.height as usize);
+                if self.is_point_sampling() {
+                    new_planes.push(nearest_plane(plane, src_g, (dw, dh)));
+                    continue;
+                }
+                let linear = self.linear_light && !(has_alpha_plane(fmt) && idx == 3);
+                let alpha_index = packed_alpha_index(fmt);
+                let out = match AxisTables::new(self.interp, &self.options, src_extent, (dw, dh)) {
+                    Some(tables) => stream_plane(
+                        plane,
+                        src_g,
+                        (dw, dh),
+                        kind,
+                        alpha_index,
+                        linear,
+                        |source, prep| tables.separable(source, prep, src_extent, dw, plane_ch),
+                    ),
+                    None => stream_plane(
+                        plane,
+                        src_g,
+                        (dw, dh),
+                        kind,
+                        alpha_index,
+                        linear,
+                        |source, prep| Bilinear::new(source, prep, src_extent, (dw, dh), plane_ch),
+                    ),
+                };
+                new_planes.push(out);
+                continue;
+            }
+            let mut samples = unpack(plane, src_g, kind);
             // A packed layout with alpha averages its colour weighted
             // by coverage (premultiplied), so the colour of a
             // transparent pixel does not bleed into its neighbours. An
@@ -449,23 +490,8 @@ impl PixelFilter for Resize {
                     let mut out = run(&samples);
                     let plain = plain.as_ref();
                     crate::exec::par_rows(&mut out.data, dw * ch, |y, line| {
-                        for (x, px) in line.chunks_exact_mut(ch).enumerate() {
-                            let alpha = px[ai];
-                            let cover = alpha * inv_full;
-                            if cover > 1e-6 {
-                                let inv = 1.0 / cover;
-                                for v in px.iter_mut() {
-                                    *v *= inv;
-                                }
-                            } else {
-                                let i = (y * dw + x) * ch;
-                                match plain {
-                                    Some(p) => px.copy_from_slice(&p.data[i..i + ch]),
-                                    None => px.fill(0.0),
-                                }
-                            }
-                            px[ai] = alpha;
-                        }
+                        let plain_row = plain.map(|p| &p.data[y * dw * ch..(y + 1) * dw * ch]);
+                        unweight_row(line, plain_row, ch, ai, inv_full);
                     });
                     out
                 }
@@ -599,15 +625,6 @@ fn packed_alpha_index(fmt: PixelFormat) -> Option<usize> {
     }
 }
 
-/// One image plane as `f32` samples: `ch` samples per position, tight
-/// row-major storage.
-struct Samples {
-    w: usize,
-    h: usize,
-    ch: usize,
-    data: Vec<f32>,
-}
-
 /// Unpack a plane's visible samples to `f32` by its storage kind.
 fn unpack(plane: &VideoPlane, g: PlaneGeometry, kind: SampleKind) -> Samples {
     let w = g.width as usize;
@@ -649,24 +666,270 @@ fn pack(s: &Samples, kind: SampleKind) -> VideoPlane {
         return VideoPlane { stride, data: out };
     }
     crate::exec::par_rows(&mut out, stride, |y, row| {
-        let src = &s.data[y * positions..(y + 1) * positions];
+        pack_row(&s.data[y * positions..(y + 1) * positions], kind, row);
+    });
+    VideoPlane { stride, data: out }
+}
+
+/// The tabulated taps of both axes of a separable selector, with the
+/// per-output divisors of the area average.
+struct AxisTables {
+    cx: Contribs,
+    cy: Contribs,
+    div_x: Option<Vec<f32>>,
+    div_y: Option<Vec<f32>>,
+}
+
+impl AxisTables {
+    /// The tables of `interp` for a `sw × sh → dw × dh` resize (`None`
+    /// for the point read and the bilinear blend, which are not
+    /// tabulated passes).
+    fn new(
+        interp: Interpolation,
+        opts: &FilterOptions,
+        (sw, sh): (usize, usize),
+        (dw, dh): (usize, usize),
+    ) -> Option<Self> {
+        let scale_x = sw as f32 / dw as f32;
+        let scale_y = sh as f32 / dh as f32;
+        match interp {
+            Interpolation::Nearest
+            | Interpolation::Bilinear
+            | Interpolation::Filter(ResampleFilter::Point) => None,
+            // The area average integrates the whole source footprint
+            // of each output pixel: overlaps as weights, the
+            // footprint's length as divisor.
+            Interpolation::Area => {
+                let (cx, len_x) = area_table(dw, sw, scale_x);
+                let (cy, len_y) = area_table(dh, sh, scale_y);
+                Some(Self {
+                    cx,
+                    cy,
+                    div_x: Some(len_x),
+                    div_y: Some(len_y),
+                })
+            }
+            // Separable 4-tap cubic convolution with the uniform
+            // Catmull-Rom weights of curve-interpolation.md §3.1 at the
+            // fractional source position, border taps replicated.
+            Interpolation::Bicubic => Some(Self {
+                cx: catmull_rom_table(dw, sw, scale_x),
+                cy: catmull_rom_table(dh, sh, scale_y),
+                div_x: None,
+                div_y: None,
+            }),
+            // The windowed-sinc / parametric-cubic family and the named
+            // filters: the kernel widened by the reduction factor.
+            _ => {
+                let kernel = Kernel::from_interpolation(interp, opts)?;
+                Some(Self {
+                    cx: axis_contributions(dw, sw, &kernel),
+                    cy: axis_contributions(dh, sh, &kernel),
+                    div_x: None,
+                    div_y: None,
+                })
+            }
+        }
+    }
+
+    /// The row pipeline over these tables.
+    fn separable<'a>(
+        &'a self,
+        source: RowSource<'a>,
+        prep: Prep,
+        src: (usize, usize),
+        dw: usize,
+        ch: usize,
+    ) -> Separable<'a> {
+        Separable::new(
+            source,
+            prep,
+            src,
+            dw,
+            ch,
+            &self.cx,
+            &self.cy,
+            self.div_x.as_deref(),
+            self.div_y.as_deref(),
+        )
+    }
+}
+
+/// Whether a packed plane has any pixel that is not fully opaque, and
+/// any with no coverage at all (alpha at `ai` of `ch` samples).
+fn alpha_scan(
+    plane: &VideoPlane,
+    g: PlaneGeometry,
+    kind: SampleKind,
+    ai: usize,
+    ch: usize,
+) -> (bool, bool) {
+    let (mut translucent, mut vacant) = (false, false);
+    for y in 0..g.height as usize {
+        let row = &plane.data[y * plane.stride..y * plane.stride + g.row_bytes];
         match kind {
             SampleKind::U8 => {
-                for (d, &v) in row.iter_mut().zip(src) {
-                    *d = v.round().clamp(0.0, 255.0) as u8;
+                for px in row.chunks_exact(ch) {
+                    translucent |= px[ai] != 255;
+                    vacant |= px[ai] == 0;
                 }
             }
             SampleKind::U16 { bits } => {
-                let max = ((1u32 << bits) - 1) as f32;
-                for (d, &v) in row.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-                    *d = (v.round().clamp(0.0, max) as u16).to_le_bytes();
+                let full = ((1u32 << bits) - 1) as u16;
+                for px in row.chunks_exact(ch * 2) {
+                    let a = u16::from_le_bytes([px[ai * 2], px[ai * 2 + 1]]);
+                    translucent |= a != full;
+                    vacant |= a == 0;
                 }
             }
             SampleKind::F32 => {
-                for (d, &v) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                    *d = v.to_le_bytes();
+                for px in row.chunks_exact(ch * 4) {
+                    let a = f32::from_le_bytes([
+                        px[ai * 4],
+                        px[ai * 4 + 1],
+                        px[ai * 4 + 2],
+                        px[ai * 4 + 3],
+                    ]);
+                    translucent |= a != 1.0;
+                    vacant |= a <= 0.0;
                 }
             }
+        }
+        if translucent && vacant {
+            break;
+        }
+    }
+    (translucent, vacant)
+}
+
+/// Undo the coverage weighting of one output row: colour divided by
+/// coverage; where no coverage reaches a pixel its colour is the plain
+/// average (`plain`, when the picture has vacant pixels at all).
+fn unweight_row(line: &mut [f32], plain: Option<&[f32]>, ch: usize, ai: usize, inv_full: f32) {
+    for (x, px) in line.chunks_exact_mut(ch).enumerate() {
+        let alpha = px[ai];
+        let cover = alpha * inv_full;
+        if cover > 1e-6 {
+            let inv = 1.0 / cover;
+            for v in px.iter_mut() {
+                *v *= inv;
+            }
+        } else {
+            match plain {
+                Some(p) => px.copy_from_slice(&p[x * ch..x * ch + ch]),
+                None => px.fill(0.0),
+            }
+        }
+        px[ai] = alpha;
+    }
+}
+
+/// One plane through a row pipeline, from its storage to the output's
+/// storage with no picture-sized intermediate: linear-light decoding
+/// and coverage weighting on the way in, their inverses and the
+/// rounding on the way out. `pipeline(source, prep)` builds the
+/// resampler over prepared source rows.
+fn stream_plane<'a, R: Rows>(
+    plane: &'a VideoPlane,
+    src_g: PlaneGeometry,
+    (dw, dh): (usize, usize),
+    kind: SampleKind,
+    alpha_index: Option<usize>,
+    linear: bool,
+    pipeline: impl Fn(RowSource<'a>, Prep) -> R,
+) -> VideoPlane {
+    let ch = (src_g.position_bytes / kind.bytes()).max(1);
+    let full = kind.max_code().map(|m| m as f32).unwrap_or(1.0);
+    let alpha_index = alpha_index.filter(|_| ch > 1);
+    // An opaque picture (every alpha at full scale) is left on the
+    // plain path, bit for bit; only where no coverage reaches an
+    // output pixel is the plain average needed besides.
+    let (translucent, vacant) = match alpha_index {
+        Some(ai) => alpha_scan(plane, src_g, kind, ai, ch),
+        None => (false, false),
+    };
+    let covered = alpha_index.filter(|_| translucent);
+    let to_linear = linear.then(|| Transfer::new(to_linear_light, kind.max_code(), full));
+    let build = |premultiply: bool| {
+        pipeline(
+            RowSource::Plane {
+                plane,
+                row_bytes: src_g.row_bytes,
+                kind,
+            },
+            Prep {
+                ch,
+                alpha: alpha_index,
+                full,
+                linear: to_linear.clone(),
+                premultiply,
+            },
+        )
+    };
+    let main = build(covered.is_some());
+    let plain = (covered.is_some() && vacant).then(|| build(false));
+    let stride = dw * ch * kind.bytes();
+    let mut out = vec![0u8; stride * dh];
+    if stride == 0 {
+        return VideoPlane { stride, data: out };
+    }
+    let inv_full = 1.0 / full;
+    crate::exec::par_bands(&mut out, stride, |y0, rows| {
+        let mut band = main.band();
+        let mut plain_band = plain.as_ref().map(|p| p.band());
+        for (i, bytes) in rows.chunks_exact_mut(stride).enumerate() {
+            let y = y0 + i;
+            let line = main.row(&mut band, y);
+            if let Some(ai) = covered {
+                let plain_row = match (&plain, &mut plain_band) {
+                    (Some(p), Some(b)) => Some(&*p.row(b, y)),
+                    _ => None,
+                };
+                unweight_row(line, plain_row, ch, ai, inv_full);
+            }
+            if linear {
+                for px in line.chunks_exact_mut(ch) {
+                    for (c, v) in px.iter_mut().enumerate() {
+                        if Some(c) != alpha_index {
+                            *v = from_linear_light(*v * inv_full) * full;
+                        }
+                    }
+                }
+            }
+            pack_row(line, kind, bytes);
+        }
+    });
+    VideoPlane { stride, data: out }
+}
+
+/// Copy the nearest source position of every output position: the
+/// position under the output centre, `round((k + ½)·S/D − ½)`. Whole
+/// positions are copied in their storage.
+fn nearest_plane(plane: &VideoPlane, src_g: PlaneGeometry, (dw, dh): (usize, usize)) -> VideoPlane {
+    let (sw, sh, bpp) = (
+        src_g.width as usize,
+        src_g.height as usize,
+        src_g.position_bytes,
+    );
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    let cols: Vec<usize> = (0..dw)
+        .map(|x| {
+            let sx = (x as f32 + 0.5) * scale_x - 0.5;
+            sx.round().clamp(0.0, (sw - 1) as f32) as usize * bpp
+        })
+        .collect();
+    let stride = dw * bpp;
+    let mut out = vec![0u8; stride * dh];
+    if stride == 0 {
+        return VideoPlane { stride, data: out };
+    }
+    crate::exec::par_rows(&mut out, stride, |y, line| {
+        let sy = (y as f32 + 0.5) * scale_y - 0.5;
+        let ny = sy.round().clamp(0.0, (sh - 1) as f32) as usize;
+        let row = &plane.data[ny * plane.stride..ny * plane.stride + src_g.row_bytes];
+        for (px, &c) in line.chunks_exact_mut(bpp).zip(&cols) {
+            px.copy_from_slice(&row[c..c + bpp]);
         }
     });
     VideoPlane { stride, data: out }
@@ -713,19 +976,12 @@ fn resample(
         interp
     };
 
-    // Area-average resampling integrates a whole source footprint per
-    // output pixel rather than point-sampling a fixed tap stencil, so it
-    // gets its own separable two-pass driver below.
-    if interp == Interpolation::Area {
-        return resample_area(src, dw, dh);
-    }
-
-    // The windowed-sinc / parametric-cubic family runs through a general
-    // separable weighted-tap driver that scales its kernel by the shrink
-    // ratio on downscale (so the reconstruction filter doubles as the
-    // anti-alias low-pass) and renormalises the per-output weights.
-    if let Some(kernel) = Kernel::from_interpolation(interp, opts) {
-        return resample_kernel(src, dw, dh, kernel);
+    // Every averaging kernel but the bilinear blend is two tabulated
+    // one-dimensional passes.
+    if let Some(t) = AxisTables::new(interp, opts, (sw, sh), (dw, dh)) {
+        return t
+            .separable(RowSource::Floats(src), Prep::none(ch), (sw, sh), dw, ch)
+            .collect();
     }
 
     // Scale factors (source units per destination unit). Use a half-pixel
@@ -783,22 +1039,13 @@ fn resample(
                 }
             });
         }
-        Interpolation::Bicubic => {
-            // Separable 4-tap cubic convolution with the uniform
-            // Catmull-Rom weights of curve-interpolation.md §3.1 at the
-            // fractional source position, border taps replicated: the
-            // weights of each axis are tabulated once and the picture
-            // goes through the two separable passes.
-            let cx = catmull_rom_table(dw, sw, scale_x);
-            let cy = catmull_rom_table(dh, sh, scale_y);
-            return separable(src, dw, dh, &cx, &cy);
-        }
-        Interpolation::Area
+        Interpolation::Bicubic
+        | Interpolation::Area
         | Interpolation::Lanczos { .. }
         | Interpolation::Mitchell
         | Interpolation::BSpline
         | Interpolation::Filter(_) => {
-            unreachable!("handled by a dedicated separable driver above")
+            unreachable!("tabulated: handled by the separable pipeline above")
         }
     }
 
@@ -865,65 +1112,6 @@ fn catmull_rom_weights(t: f32) -> [f32; 4] {
         0.5 * (-3.0 * t3 + 4.0 * t2 + t),
         0.5 * (t3 - t2),
     ]
-}
-
-/// Separable area-average ("box") resampling. Each axis is integrated
-/// independently: a horizontal pass collapses the source columns into
-/// `dw` averaged columns, then a vertical pass collapses the rows into
-/// `dh` averaged rows. Each output sample is the coverage-weighted mean
-/// of the source samples its footprint `[k·scale, (k+1)·scale)` spans,
-/// with fractional weights at the two ragged ends so non-integer ratios
-/// are exact. On upscale (footprint < 1 px) the single covered sample
-/// carries full weight, degenerating to nearest-neighbour.
-fn resample_area(src: &Samples, dw: usize, dh: usize) -> Samples {
-    let (sw, sh, ch) = (src.w, src.h, src.ch);
-    let scale_x = sw as f32 / dw as f32;
-    let scale_y = sh as f32 / dh as f32;
-    // The overlap of every source pixel with every output footprint,
-    // tabulated once per axis, with each footprint's length.
-    let (cx, len_x) = area_table(dw, sw, scale_x);
-    let (cy, len_y) = area_table(dh, sh, scale_y);
-
-    // Pass 1: horizontal — produce a (dw × sh) intermediate.
-    let mut mid = vec![0.0f32; dw * sh * ch];
-    crate::exec::par_rows(&mut mid, dw * ch, |sy, line| {
-        let row = &src.data[sy * sw * ch..(sy + 1) * sw * ch];
-        for (k, (px, len)) in line.chunks_exact_mut(ch).zip(&len_x).enumerate() {
-            for &(sx, w) in cx.of(k) {
-                let sx = sx as usize;
-                for (o, v) in px.iter_mut().zip(&row[sx * ch..sx * ch + ch]) {
-                    *o += w * *v;
-                }
-            }
-            for o in px.iter_mut() {
-                *o /= len;
-            }
-        }
-    });
-
-    // Pass 2: vertical — collapse the (dw × sh) intermediate to (dw × dh).
-    let mut out = vec![0.0f32; dw * dh * ch];
-    let mid = &mid;
-    crate::exec::par_rows(&mut out, dw * ch, |y, line| {
-        for &(sy, w) in cy.of(y) {
-            let sy = sy as usize;
-            let row = &mid[sy * dw * ch..(sy + 1) * dw * ch];
-            for (o, v) in line.iter_mut().zip(row) {
-                *o += w * *v;
-            }
-        }
-        let len = len_y[y];
-        for o in line.iter_mut() {
-            *o /= len;
-        }
-    });
-
-    Samples {
-        w: dw,
-        h: dh,
-        ch,
-        data: out,
-    }
 }
 
 /// The area-average taps of one axis: for every output index the source
@@ -1830,100 +2018,6 @@ fn axis_contributions(dst_len: usize, src_len: usize, k: &Kernel) -> Contribs {
         table.ends.push(table.taps.len());
     }
     table
-}
-
-/// Precomputed taps of one axis: for every output index the
-/// `(source index, weight)` pairs it gathers, stored end to end (one
-/// allocation for the axis, none per output position).
-struct Contribs {
-    taps: Vec<(u32, f32)>,
-    /// `ends[k]` is one past the last tap of output index `k`.
-    ends: Vec<usize>,
-}
-
-impl Contribs {
-    /// The taps of output index `k`.
-    #[inline]
-    fn of(&self, k: usize) -> &[(u32, f32)] {
-        let first = if k == 0 { 0 } else { self.ends[k - 1] };
-        &self.taps[first..self.ends[k]]
-    }
-}
-
-/// One row of the horizontal pass for `N` samples per position: every
-/// output position is the weighted sum of its taps.
-#[inline]
-fn gather_row<const N: usize>(line: &mut [f32], row: &[f32], table: &Contribs) {
-    let row = row.as_chunks::<N>().0;
-    for (k, px) in line.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-        for &(sx, w) in table.of(k) {
-            for (o, v) in px.iter_mut().zip(&row[sx as usize]) {
-                *o += w * *v;
-            }
-        }
-    }
-}
-
-/// General separable weighted-kernel resampler shared by every
-/// [`ResampleFilter`] and the windowed-sinc / parametric-cubic selectors.
-/// A horizontal pass collapses the source columns onto `dw` weighted
-/// columns, then a vertical pass collapses the rows onto `dh`. The
-/// weights of each axis are tabulated once; nothing is allocated per
-/// row or per pixel.
-fn resample_kernel(src: &Samples, dw: usize, dh: usize, kernel: Kernel) -> Samples {
-    let (sw, sh) = (src.w, src.h);
-    let cx = axis_contributions(dw, sw, &kernel);
-    let cy = axis_contributions(dh, sh, &kernel);
-    separable(src, dw, dh, &cx, &cy)
-}
-
-/// The two passes over tabulated taps: horizontal `(sw × sh) → (dw ×
-/// sh)`, then vertical `→ (dw × dh)`.
-fn separable(src: &Samples, dw: usize, dh: usize, cx: &Contribs, cy: &Contribs) -> Samples {
-    let (sw, sh, ch) = (src.w, src.h, src.ch);
-
-    // Pass 1: horizontal. Rows are independent.
-    let mut mid = vec![0.0f32; dw * sh * ch];
-    crate::exec::par_rows(&mut mid, dw * ch, |sy, line| {
-        let row = &src.data[sy * sw * ch..(sy + 1) * sw * ch];
-        match ch {
-            1 => gather_row::<1>(line, row, cx),
-            2 => gather_row::<2>(line, row, cx),
-            3 => gather_row::<3>(line, row, cx),
-            4 => gather_row::<4>(line, row, cx),
-            _ => {
-                for (k, px) in line.chunks_exact_mut(ch).enumerate() {
-                    for &(sx, w) in cx.of(k) {
-                        let sx = sx as usize;
-                        for (o, v) in px.iter_mut().zip(&row[sx * ch..sx * ch + ch]) {
-                            *o += w * *v;
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    // Pass 2: vertical — each output row is a weighted sum of whole
-    // intermediate rows.
-    let mut out = vec![0.0f32; dw * dh * ch];
-    let mid = &mid;
-    crate::exec::par_rows(&mut out, dw * ch, |y, line| {
-        for &(sy, w) in cy.of(y) {
-            let sy = sy as usize;
-            let row = &mid[sy * dw * ch..(sy + 1) * dw * ch];
-            for (o, v) in line.iter_mut().zip(row) {
-                *o += w * *v;
-            }
-        }
-    });
-
-    Samples {
-        w: dw,
-        h: dh,
-        ch,
-        data: out,
-    }
 }
 
 /// The continuous source footprint `[lo, hi)` of output index `k` at the

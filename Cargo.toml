@@ -21,3 +21,7 @@ serde_json = "1"
 [[bench]]
 name = "throughput"
 harness = false
+
+[[bench]]
+name = "resize"
+harness = false

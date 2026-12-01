@@ -814,6 +814,7 @@ mod replan;
 mod resample_engine;
 pub mod resize;
 pub mod resize_modes;
+mod resize_stream;
 pub mod roberts;
 pub mod roll;
 pub mod rotate;
