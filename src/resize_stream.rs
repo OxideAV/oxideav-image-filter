@@ -68,12 +68,48 @@ pub(crate) struct Samples {
 }
 
 /// One row of the horizontal pass for `N` samples per position: every
-/// output position is the weighted sum of its taps (`line` starts at
-/// zero).
+/// output position is the weighted sum of its taps, added in tap order
+/// onto what `line` holds (zero).
+///
+/// The sum of one position is a chain of dependent additions, so one
+/// position at a time the pass runs at the latency of an addition per
+/// tap. Four neighbouring positions are independent chains: they are
+/// advanced together, tap by tap, which keeps every chain's own order
+/// (and so every result, bit for bit) while four times as many
+/// additions are in flight.
 #[inline]
 fn gather_row<const N: usize>(line: &mut [f32], row: &[f32], table: &Contribs) {
     let row = row.as_chunks::<N>().0;
-    for (k, px) in line.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+    let out = line.as_chunks_mut::<N>().0;
+    let mut k = 0;
+    while k + 4 <= out.len() {
+        let taps = [
+            table.of(k),
+            table.of(k + 1),
+            table.of(k + 2),
+            table.of(k + 3),
+        ];
+        let common = taps.iter().map(|t| t.len()).min().unwrap_or(0);
+        let mut acc = [out[k], out[k + 1], out[k + 2], out[k + 3]];
+        for i in 0..common {
+            for (a, t) in acc.iter_mut().zip(&taps) {
+                let (sx, w) = t[i];
+                for (o, v) in a.iter_mut().zip(&row[sx as usize]) {
+                    *o += w * *v;
+                }
+            }
+        }
+        for (a, t) in acc.iter_mut().zip(&taps) {
+            for &(sx, w) in &t[common..] {
+                for (o, v) in a.iter_mut().zip(&row[sx as usize]) {
+                    *o += w * *v;
+                }
+            }
+        }
+        out[k..k + 4].copy_from_slice(&acc);
+        k += 4;
+    }
+    for (px, k) in out[k..].iter_mut().zip(k..) {
         for &(sx, w) in table.of(k) {
             for (o, v) in px.iter_mut().zip(&row[sx as usize]) {
                 *o += w * *v;
