@@ -43,6 +43,7 @@ fn p(name: &'static str, filter: impl TwoInputImageFilter + 'static) -> PairEntr
 pub fn all_single() -> Vec<Entry> {
     vec![
         e("AdaptiveBlur", AdaptiveBlur::new(1.0)),
+        e("AdaptiveResize", AdaptiveResize::new(5, 3)),
         e("AdaptiveSharpen", AdaptiveSharpen::new(1.0)),
         e("AdaptiveThreshold", AdaptiveThreshold::new(1, 0)),
         e("Affine", Affine::identity()),
@@ -275,6 +276,7 @@ pub fn all_single() -> Vec<Entry> {
         e("Sample", Sample::new(5, 3)),
         e("Scale", Scale::new(5, 3)),
         e("Sepia", Sepia::new(0.8)),
+        e("Thumbnail", Thumbnail::new(1, 1)),
         e("Shade", Shade::new(30.0, 30.0)),
         e("Shade(color)", Shade::new(30.0, 30.0).with_color(true)),
         e("ShadowHighlight", ShadowHighlight::new(0.3, 0.3)),

@@ -124,6 +124,8 @@ const CHANGES_EXTENT: &[&str] = &[
     "Rotate",
     "Sample",
     "Scale",
+    "AdaptiveResize",
+    "Thumbnail",
     "Shave",
     "Shear",
     "Splice",

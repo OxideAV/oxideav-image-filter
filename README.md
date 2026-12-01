@@ -1468,7 +1468,7 @@ a kernel averages colour across pixels of different coverage (`Blur`,
 `Sharpen`, `Unsharp`, `Resize` on the packed layouts, the distortions'
 EWA), the colour is weighted by it.
 
-179 of 186 catalogued filters take 16-bit and float pictures; the rest refuse a deep picture with a typed
+181 of 188 catalogued filters take 16-bit and float pictures; the rest refuse a deep picture with a typed
 `Unsupported` (never a silent narrowing). `tests/depth_support_table.rs`
 regenerates this table from the filters' own declarations and fails
 when a row here is out of date; `tests/depth_analytic.rs` and
@@ -1492,6 +1492,7 @@ sample directly.
 | filter | 8-bit | 16-bit | float | why not |
 |---|---|---|---|---|
 | `AdaptiveBlur` | yes | yes | yes |  |
+| `AdaptiveResize` | yes | yes | yes |  |
 | `AdaptiveSharpen` | yes | yes | yes |  |
 | `AdaptiveThreshold` | yes | yes | yes |  |
 | `Affine` | yes | yes | yes |  |
@@ -1633,6 +1634,7 @@ sample directly.
 | `Sample` | yes | yes | yes |  |
 | `Scale` | yes | yes | yes |  |
 | `Sepia` | yes | yes | yes |  |
+| `Thumbnail` | yes | yes | yes |  |
 | `Shade` | yes | yes | yes |  |
 | `Shade(color)` | yes | yes | yes |  |
 | `ShadowHighlight` | yes | yes | yes |  |

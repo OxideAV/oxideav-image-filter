@@ -117,6 +117,10 @@ pub struct Resize {
     options: FilterOptions,
     cylindrical: bool,
     linear_light: bool,
+    /// Staged reduction (see [`crate::Thumbnail`]): a point-sampling and
+    /// a box-averaging stage ahead of the kernel when the reduction is
+    /// large.
+    staged: bool,
 }
 
 /// The layouts whose samples are RGB or grey intensities (and alpha):
@@ -177,7 +181,18 @@ impl Resize {
             options: FilterOptions::new(),
             cylindrical: false,
             linear_light: false,
+            staged: false,
         }
+    }
+
+    /// Reduce in stages when the reduction is large: with both
+    /// reduction factors at least 5, point-sample to four times the
+    /// target first; with both at least 3, box-average to twice the
+    /// target; then the kernel. The stages hand each other unrounded
+    /// samples.
+    pub(crate) fn staged(mut self) -> Self {
+        self.staged = true;
+        self
     }
 
     /// Apply the kernel cylindrically instead of separably: every output
@@ -356,6 +371,48 @@ impl PixelFilter for Resize {
                 new_planes.push(pack(&out, kind));
                 continue;
             }
+            // The extents of the stages ahead of the kernel, on this
+            // plane's own grid.
+            let mut stages: [Option<(usize, usize)>; 2] = [None, None];
+            if self.staged {
+                let at_least = |k: u64| {
+                    params.width as u64 >= k * new_w as u64
+                        && params.height as u64 >= k * new_h as u64
+                };
+                let plane_extent = |k: u32| {
+                    layout::plane_geometry(fmt, idx, new_w * k, new_h * k)
+                        .map(|g| (g.width as usize, g.height as usize))
+                };
+                if at_least(5) {
+                    stages[0] = plane_extent(4);
+                }
+                if at_least(3) {
+                    stages[1] = plane_extent(2);
+                }
+            }
+            let run = |s: &Samples| -> Samples {
+                let mut cur: Option<Samples> = None;
+                if let Some((w, h)) = stages[0] {
+                    cur = Some(point_sample(s, w, h));
+                }
+                if let Some((w, h)) = stages[1] {
+                    let boxed = resample(
+                        cur.as_ref().unwrap_or(s),
+                        w,
+                        h,
+                        Interpolation::Filter(ResampleFilter::Box),
+                        &FilterOptions::new(),
+                    );
+                    cur = Some(boxed);
+                }
+                resample(
+                    cur.as_ref().unwrap_or(s),
+                    dw,
+                    dh,
+                    self.interp,
+                    &self.options,
+                )
+            };
             let covered = alpha_index
                 .filter(|_| !self.is_point_sampling() && samples.ch > 1)
                 .filter(|&ai| {
@@ -365,7 +422,7 @@ impl PixelFilter for Resize {
                         .any(|px| px[ai] != full)
                 });
             let out = match covered {
-                None => resample(&samples, dw, dh, self.interp, &self.options),
+                None => run(&samples),
                 Some(ai) => {
                     let ch = samples.ch;
                     // Only where no coverage reaches an output pixel is
@@ -375,7 +432,7 @@ impl PixelFilter for Resize {
                         .data
                         .chunks_exact(ch)
                         .any(|px| px[ai] <= 0.0)
-                        .then(|| resample(&samples, dw, dh, self.interp, &self.options));
+                        .then(|| run(&samples));
                     let inv_full = 1.0 / full;
                     let row = samples.w * ch;
                     crate::exec::par_rows(&mut samples.data, row, |_, line| {
@@ -389,7 +446,7 @@ impl PixelFilter for Resize {
                             px[ai] = alpha;
                         }
                     });
-                    let mut out = resample(&samples, dw, dh, self.interp, &self.options);
+                    let mut out = run(&samples);
                     let plain = plain.as_ref();
                     crate::exec::par_rows(&mut out.data, dw * ch, |y, line| {
                         for (x, px) in line.chunks_exact_mut(ch).enumerate() {
@@ -613,6 +670,29 @@ fn pack(s: &Samples, kind: SampleKind) -> VideoPlane {
         }
     });
     VideoPlane { stride, data: out }
+}
+
+/// Point-sample a plane to `dw × dh` by the pixel-centre rule of
+/// [`crate::Sample`].
+fn point_sample(src: &Samples, dw: usize, dh: usize) -> Samples {
+    let ch = src.ch;
+    let cols: Vec<usize> = (0..dw)
+        .map(|x| crate::Sample::source_index(x as u32, dw as u32, src.w as u32) as usize * ch)
+        .collect();
+    let mut data = Vec::with_capacity(dw * dh * ch);
+    for y in 0..dh {
+        let sy = crate::Sample::source_index(y as u32, dh as u32, src.h as u32) as usize;
+        let row = &src.data[sy * src.w * ch..(sy + 1) * src.w * ch];
+        for &c in &cols {
+            data.extend_from_slice(&row[c..c + ch]);
+        }
+    }
+    Samples {
+        w: dw,
+        h: dh,
+        ch,
+        data,
+    }
 }
 
 /// Resample `src` to `dw × dh` with `interp`. Every kernel works in
@@ -1510,7 +1590,9 @@ impl Kernel {
     /// The weight at signed distance `x` (unit-scale source pixels).
     fn weight(&self, x: f32) -> f32 {
         let xs = x / self.blur;
-        if xs.abs() > self.support {
+        // A tap the range rule put exactly on the support edge must not
+        // fall off it by a binary32 rounding of its distance.
+        if xs.abs() > self.support * 1.000_01 {
             return 0.0;
         }
         let w = match self.window {
@@ -1690,50 +1772,53 @@ fn mitchell_netravali(x: f32, b: f32, c: f32) -> f32 {
     v / 6.0
 }
 
-/// One axis of the general separable weighted-tap resampler: for each
-/// output index `k` build the list of `(source_index, weight)` taps whose
-/// kernel support overlaps `k`.
+/// The taps of one axis for a separable kernel.
 ///
-/// The kernel is centred on the continuous source position
-/// `c = (k + 0.5)·scale − 0.5` (the same half-pixel-centred mapping the
-/// point-sampling path uses). On **downscale** (`scale > 1`) the kernel is
-/// stretched by `scale` — `weight ∝ φ((i − c)/scale)` over a support of
-/// `radius·scale` source pixels — so the reconstruction filter's cutoff
-/// drops to the output Nyquist and the pass low-passes the input before
-/// decimating (alias-free). On upscale (`scale ≤ 1`) the kernel keeps its
-/// native unit width. Taps outside the picture are dropped and the
-/// remaining weights renormalised to sum to 1 (the edge rule `magick`
-/// follows: an impulse at pixel 0 reproduces its measured response), so
-/// a flat field always reproduces.
-fn axis_contributions(dst_len: usize, src_len: usize, scale: f32, k: &Kernel) -> Contribs {
+/// In continuous source coordinates (pixel `i` covers `[i, i + 1)`, its
+/// centre at `i + ½`) output index `k` is centred on `b = (k + ½) ·
+/// S / D`. On reduction the kernel is stretched by the reduction
+/// factor `f = max(S / D, 1)` — `weight ∝ φ((i + ½ − b) / f)` over a
+/// radius of `r·f` source pixels — so the reconstruction filter's
+/// cutoff drops to the output Nyquist and the pass low-passes the input
+/// before decimating; on enlargement it keeps its native width.
+///
+/// The taps are the pixels `⌊b − r·f + ½⌋ ≤ i < ⌊b + r·f + ½⌋` inside
+/// the picture: a pixel centre exactly on the kernel's upper edge is
+/// in, one exactly on its lower edge is out, so a box of an exact
+/// `n + ½` pixels (a 3 : 2 reduction) splits the source into disjoint
+/// runs instead of counting the shared pixel twice. Taps outside the
+/// picture are dropped and the rest renormalised to sum to 1, so a
+/// flat field always reproduces. Positions are computed in binary64
+/// (`b` as `(k + ½) / (D / S)`), the weights in binary32. The range
+/// and edge rules reproduce a black-box resizer tap for tap (28 extent
+/// pairs with centres on kernel edges, and impulse responses at the
+/// picture edge).
+fn axis_contributions(dst_len: usize, src_len: usize, k: &Kernel) -> Contribs {
+    let factor = dst_len as f64 / src_len as f64;
     // Filter scale: widen on shrink, native on enlarge.
-    let filt = scale.max(1.0);
-    let radius = k.radius() * filt;
+    let filt = (src_len as f64 / dst_len as f64).max(1.0);
+    let radius = k.radius() as f64 * filt;
     let mut table = Contribs {
         taps: Vec::with_capacity(dst_len * ((2.0 * radius).ceil() as usize + 1).min(src_len)),
         ends: Vec::with_capacity(dst_len),
     };
     for out in 0..dst_len {
-        let centre = (out as f32 + 0.5) * scale - 0.5;
-        // A source centre can land exactly on the support edge (65 → 24
-        // puts one on the box edge); binary32 rounding must not drop it.
-        let lo = ((centre - radius - 1e-4).ceil() as isize).max(0);
-        let hi = ((centre + radius + 1e-4).floor() as isize).min(src_len as isize - 1);
+        let bisect = (out as f64 + 0.5) / factor;
+        let lo = (bisect - radius + 0.5).max(0.0).floor() as usize;
+        let hi = ((bisect + radius + 0.5).floor().max(0.0) as usize).min(src_len);
         let first = table.taps.len();
         let mut wsum = 0.0f32;
-        let mut i = lo;
-        while i <= hi {
-            let w = k.weight((i as f32 - centre) / filt);
+        for i in lo..hi {
+            let w = k.weight(((i as f64 + 0.5 - bisect) / filt) as f32);
             if w != 0.0 {
                 table.taps.push((i as u32, w));
                 wsum += w;
             }
-            i += 1;
         }
         if table.taps.len() == first || wsum.abs() < 1e-12 {
             // Degenerate (no tap inside the support, or the weights cancel):
             // sample the nearest source pixel with unit weight.
-            let si = centre.round().clamp(0.0, src_len as f32 - 1.0) as u32;
+            let si = (bisect.floor().max(0.0) as usize).min(src_len - 1) as u32;
             table.taps.truncate(first);
             table.taps.push((si, 1.0));
         } else {
@@ -1787,10 +1872,8 @@ fn gather_row<const N: usize>(line: &mut [f32], row: &[f32], table: &Contribs) {
 /// row or per pixel.
 fn resample_kernel(src: &Samples, dw: usize, dh: usize, kernel: Kernel) -> Samples {
     let (sw, sh) = (src.w, src.h);
-    let scale_x = sw as f32 / dw as f32;
-    let scale_y = sh as f32 / dh as f32;
-    let cx = axis_contributions(dw, sw, scale_x, &kernel);
-    let cy = axis_contributions(dh, sh, scale_y, &kernel);
+    let cx = axis_contributions(dw, sw, &kernel);
+    let cy = axis_contributions(dh, sh, &kernel);
     separable(src, dw, dh, &cx, &cy)
 }
 

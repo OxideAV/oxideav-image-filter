@@ -19,7 +19,8 @@ use std::process::Command;
 
 use oxideav_core::{PixelFormat, VideoFrame, VideoPlane};
 use oxideav_image_filter::{
-    FilterOptions, ImageFilter, Interpolation, ResampleFilter, Resize, VideoStreamParams,
+    AdaptiveResize, FilterOptions, ImageFilter, Interpolation, ResampleFilter, Resize, Thumbnail,
+    VideoStreamParams,
 };
 
 fn params(fmt: PixelFormat, w: u32, h: u32) -> VideoStreamParams {
@@ -291,4 +292,237 @@ fn rose_resized_live_matches_magick_at_45db() {
         }
     }
     eprintln!("{}", report.join("\n"));
+}
+
+/// A 600 × 450 picture with structure at every scale (smooth ramps, a
+/// zone plate, hard edges and noise), as packed RGB of `bytes` bytes per
+/// sample (little-endian), and with `alpha` a fourth varying channel.
+fn test_card(bytes: usize, alpha: bool) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (600u32, 450u32);
+    let mut out = Vec::with_capacity((w * h) as usize * 4 * bytes);
+    let mut s = 12345u32;
+    for y in 0..h {
+        for x in 0..w {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = (s >> 16) as f64 / 65535.0;
+            let (fx, fy) = (x as f64 / w as f64, y as f64 / h as f64);
+            let r2 = (fx - 0.5).powi(2) + (fy - 0.5).powi(2);
+            let zone = 0.5 + 0.5 * (r2 * 900.0).cos();
+            let edge = if (x / 37 + y / 23) % 2 == 0 {
+                0.85
+            } else {
+                0.1
+            };
+            let px = [
+                0.6 * zone + 0.4 * fx,
+                0.5 * edge + 0.5 * n,
+                0.7 * fy + 0.3 * (1.0 - zone),
+                0.25 + 0.75 * (0.5 + 0.5 * ((fx * 9.0).sin() * (fy * 7.0).cos())),
+            ];
+            for &v in &px[..if alpha { 4 } else { 3 }] {
+                if bytes == 1 {
+                    out.push((v * 255.0).round() as u8);
+                } else {
+                    out.extend_from_slice(&((v * 65535.0).round() as u16).to_le_bytes());
+                }
+            }
+        }
+    }
+    (w, h, out)
+}
+
+/// Run `magick` on a raw picture file with `ops`, returning raw samples
+/// of the same layout and depth.
+fn magick_on(
+    bin: &str,
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    depth: u32,
+    alpha: bool,
+    ops: &[&str],
+) -> Vec<u8> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("oxideav-if-resize-{}-{id}.raw", std::process::id()));
+    std::fs::write(&path, raw).unwrap();
+    let kind = if alpha { "rgba" } else { "rgb" };
+    let mut args: Vec<String> = vec![
+        "-size".into(),
+        format!("{w}x{h}"),
+        "-depth".into(),
+        depth.to_string(),
+        "-endian".into(),
+        "LSB".into(),
+        format!("{kind}:{}", path.display()),
+    ];
+    args.extend(ops.iter().map(|s| s.to_string()));
+    args.extend([
+        "-depth".into(),
+        depth.to_string(),
+        "-endian".into(),
+        "LSB".into(),
+        format!("{kind}:-"),
+    ]);
+    let out = Command::new(bin).args(&args).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn frame(data: Vec<u8>, stride: usize) -> VideoFrame {
+    VideoFrame {
+        pts: None,
+        planes: vec![VideoPlane { stride, data }],
+    }
+}
+
+/// Every named filter on integer and odd ratios, both directions, at 8
+/// and 16 bits: the per-kernel figures the README quotes
+/// (`IMF_PRINT_TABLE=1` prints the table).
+#[test]
+fn kernel_matrix_live_per_filter_psnr() {
+    let Some(bin) = magick() else {
+        eprintln!("magick not on the path: live kernel matrix skipped");
+        return;
+    };
+    // (label, target) from the 600 × 450 card.
+    let cases: [(&str, u32, u32); 8] = [
+        ("1/2", 300, 225),
+        ("1/3", 200, 150),
+        ("1/5", 120, 90),
+        ("0.37x", 223, 167),
+        ("0.7x", 421, 316),
+        ("2x", 1200, 900),
+        ("3x", 1800, 1350),
+        ("1.37x", 823, 617),
+    ];
+    let print = std::env::var_os("IMF_PRINT_TABLE").is_some();
+    let mut table = String::new();
+    for &filter in ResampleFilter::ALL {
+        let mut row = format!("| `{}` |", filter.name());
+        for &(depth, fmt, bytes) in &[
+            (8u32, PixelFormat::Rgb24, 1usize),
+            (16, PixelFormat::Rgb48Le, 2),
+        ] {
+            let (w, h, src) = test_card(bytes, false);
+            let input = frame(src.clone(), w as usize * 3 * bytes);
+            let (mut down, mut up) = (f64::INFINITY, f64::INFINITY);
+            for &(label, tw, th) in &cases {
+                let geo = format!("{tw}x{th}!");
+                let want = magick_on(
+                    &bin,
+                    &src,
+                    w,
+                    h,
+                    depth,
+                    false,
+                    &["-filter", filter.name(), "-resize", &geo],
+                );
+                let got = Resize::new(tw, th)
+                    .with_filter(filter)
+                    .apply(&input, params(fmt, w, h))
+                    .unwrap();
+                let db = psnr(&got.planes[0].data, &want, depth);
+                assert!(
+                    db >= 45.0,
+                    "{} {depth}-bit {label}: PSNR {db:.2} dB < 45",
+                    filter.name()
+                );
+                if tw < w {
+                    down = down.min(db);
+                } else {
+                    up = up.min(db);
+                }
+            }
+            let show = |v: f64| {
+                if v.is_infinite() {
+                    "identical".to_string()
+                } else {
+                    format!("{v:.1}")
+                }
+            };
+            row += &format!(" {} | {} |", show(down), show(up));
+        }
+        table += &row;
+        table.push('\n');
+    }
+    if print {
+        println!("{table}");
+    }
+}
+
+/// The staged thumbnail and the adaptive resize against the validator.
+#[test]
+fn thumbnail_and_adaptive_resize_live() {
+    let Some(bin) = magick() else {
+        eprintln!("magick not on the path: live thumbnail comparison skipped");
+        return;
+    };
+    for &(depth, bytes) in &[(8u32, 1usize), (16, 2)] {
+        for alpha in [false, true] {
+            let fmt = match (bytes, alpha) {
+                (1, false) => PixelFormat::Rgb24,
+                (1, true) => PixelFormat::Rgba,
+                (_, false) => PixelFormat::Rgb48Le,
+                (_, true) => PixelFormat::Rgba64Le,
+            };
+            let ch = if alpha { 4 } else { 3 };
+            let (w, h, src) = test_card(bytes, alpha);
+            let input = frame(src.clone(), w as usize * ch * bytes);
+            // Plain (< 3 : 1), box stage (3 … 5 : 1), sample stage (≥ 5 : 1),
+            // unequal factors, enlargement.
+            for (tw, th) in [
+                (250u32, 190u32),
+                (200, 150),
+                (150, 112),
+                (121, 91),
+                (120, 90),
+                (60, 45),
+                (13, 7),
+                (100, 150),
+                (60, 112),
+                (60, 90),
+                (900, 700),
+            ] {
+                let geo = format!("{tw}x{th}!");
+                let want = magick_on(&bin, &src, w, h, depth, alpha, &["-thumbnail", &geo]);
+                let got = Thumbnail::new(tw, th)
+                    .apply(&input, params(fmt, w, h))
+                    .unwrap();
+                let db = psnr(&got.planes[0].data, &want, depth);
+                eprintln!("thumbnail {fmt:?} {geo}: {db:.1} dB");
+                assert!(db >= 45.0, "thumbnail {fmt:?} {geo}: {db:.2} dB");
+            }
+            // With partial alpha the validator divides the interpolated
+            // colour by the interpolated alpha without weighting it
+            // first (a constant colour comes back scaled by 1 / alpha);
+            // the comparison is on opaque pictures.
+            if alpha {
+                continue;
+            }
+            for (tw, th) in [
+                (300u32, 225u32),
+                (223, 167),
+                (421, 316),
+                (1200, 900),
+                (823, 617),
+                (77, 500),
+            ] {
+                let geo = format!("{tw}x{th}!");
+                let want = magick_on(&bin, &src, w, h, depth, alpha, &["-adaptive-resize", &geo]);
+                let got = AdaptiveResize::new(tw, th)
+                    .apply(&input, params(fmt, w, h))
+                    .unwrap();
+                let db = psnr(&got.planes[0].data, &want, depth);
+                eprintln!("adaptive-resize {fmt:?} {geo}: {db:.1} dB");
+                assert!(db >= 45.0, "adaptive-resize {fmt:?} {geo}: {db:.2} dB");
+            }
+        }
+    }
 }
