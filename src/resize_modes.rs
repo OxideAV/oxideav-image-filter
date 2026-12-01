@@ -31,7 +31,7 @@
 
 use oxideav_core::{Error, PixelFormat, VideoFrame};
 
-use crate::{PixelFilter, ResampleFilter, Resize, VideoStreamParams, deep, exec, layout};
+use crate::{PixelFilter, ResampleFilter, Resize, VideoStreamParams, layout};
 
 /// How a requested box relates to the output extent.
 #[non_exhaustive]
@@ -405,9 +405,25 @@ impl AdaptiveResize {
     }
 }
 
+/// The layouts [`AdaptiveResize`] reads in their own storage: packed
+/// grey, grey + alpha, RGB and RGBA at 8 bits, 16 bits and float.
+const MESH_LAYOUTS: &[PixelFormat] = &[
+    PixelFormat::Gray8,
+    PixelFormat::Rgb24,
+    PixelFormat::Rgba,
+    PixelFormat::Ya8,
+    PixelFormat::Gray16Le,
+    PixelFormat::Rgb48Le,
+    PixelFormat::Rgba64Le,
+    PixelFormat::Ya16Le,
+    PixelFormat::GrayF32Le,
+    PixelFormat::RgbF32Le,
+    PixelFormat::RgbaF32Le,
+];
+
 impl PixelFilter for AdaptiveResize {
     fn accepted_formats(&self) -> &'static [PixelFormat] {
-        layout::PACKED_8BIT_DEEP
+        MESH_LAYOUTS
     }
 
     fn apply_pixels(
@@ -415,81 +431,6 @@ impl PixelFilter for AdaptiveResize {
         input: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
-        let (dw, dh) = (self.width as usize, self.height as usize);
-        deep::run_any(input, params, |img| {
-            let (sw, sh, ch) = (img.width() as usize, img.height() as usize, img.channels());
-            let mut out = deep::FloatImage::new(dw as u32, dh as u32, ch);
-            if sw == 0 || sh == 0 {
-                return Ok(out);
-            }
-            let src = img.samples();
-            let alpha = (ch == 4).then_some(3usize);
-            let luma = |p: &[f32]| -> f32 {
-                if ch >= 3 {
-                    0.212_656 * p[0] + 0.715_158 * p[1] + 0.072_186 * p[2]
-                } else {
-                    p[0]
-                }
-            };
-            // Per output column: left source column, right source column, fraction.
-            let axis = |n: usize, s: usize| -> Vec<(usize, usize, f32)> {
-                (0..n)
-                    .map(|k| {
-                        let pos = (k as f64 + 0.5) * s as f64 / n as f64 - 0.5;
-                        let base = pos.floor();
-                        let i0 = (base.max(0.0) as usize).min(s - 1);
-                        let i1 = ((base + 1.0).max(0.0) as usize).min(s - 1);
-                        (i0, i1, (pos - base) as f32)
-                    })
-                    .collect()
-            };
-            let cols = axis(dw, sw);
-            let rows = axis(dh, sh);
-            exec::par_rows(out.samples_mut(), (dw * ch).max(1), |y, line| {
-                let (y0, y1, v) = rows[y];
-                let top = &src[y0 * sw * ch..(y0 + 1) * sw * ch];
-                let bottom = &src[y1 * sw * ch..(y1 + 1) * sw * ch];
-                for (px, &(x0, x1, u)) in line.chunks_exact_mut(ch).zip(&cols) {
-                    let a = &top[x0 * ch..x0 * ch + ch];
-                    let b = &top[x1 * ch..x1 * ch + ch];
-                    let c = &bottom[x0 * ch..x0 * ch + ch];
-                    let d = &bottom[x1 * ch..x1 * ch + ch];
-                    let along_ad = (luma(a) - luma(d)).abs() < (luma(b) - luma(c)).abs();
-                    let plane = |a: f32, b: f32, c: f32, d: f32| -> f32 {
-                        if along_ad {
-                            if u >= v {
-                                a + (b - a) * u + (d - b) * v
-                            } else {
-                                a + (c - a) * v + (d - c) * u
-                            }
-                        } else if u + v <= 1.0 {
-                            a + (b - a) * u + (c - a) * v
-                        } else {
-                            d + (c - d) * (1.0 - u) + (b - d) * (1.0 - v)
-                        }
-                    };
-                    match alpha {
-                        None => {
-                            for (i, o) in px.iter_mut().enumerate() {
-                                *o = plane(a[i], b[i], c[i], d[i]);
-                            }
-                        }
-                        Some(ai) => {
-                            let cover = plane(a[ai], b[ai], c[ai], d[ai]);
-                            for i in 0..ai {
-                                px[i] = if cover > 1e-6 {
-                                    plane(a[i] * a[ai], b[i] * b[ai], c[i] * c[ai], d[i] * d[ai])
-                                        / cover
-                                } else {
-                                    plane(a[i], b[i], c[i], d[i])
-                                };
-                            }
-                            px[ai] = cover;
-                        }
-                    }
-                }
-            });
-            Ok(out)
-        })
+        crate::resize::mesh_interpolate(input, params, self.width, self.height)
     }
 }

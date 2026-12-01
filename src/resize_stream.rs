@@ -624,6 +624,132 @@ impl Rows for Bilinear<'_> {
     }
 }
 
+/// Mesh interpolation, row by row: each output position reads the
+/// source at its centre; the four samples around that point are split
+/// into two triangles along the diagonal whose ends are closer in
+/// intensity and every channel is the plane through the three corners
+/// of the triangle the point falls in (see [`crate::AdaptiveResize`]).
+/// Channels are read by count: 1 grey, 2 grey + alpha, 3 RGB, 4 RGBA.
+pub(crate) struct Mesh<'a> {
+    source: RowSource<'a>,
+    sw: usize,
+    dw: usize,
+    ch: usize,
+    /// Full-scale code (1 for float): the unit of coverage.
+    full: f32,
+    /// Per output column / row: the two source indices and the fraction.
+    cols: Vec<(usize, usize, f32)>,
+    rows: Vec<(usize, usize, f32)>,
+}
+
+impl<'a> Mesh<'a> {
+    pub(crate) fn new(
+        source: RowSource<'a>,
+        (sw, sh): (usize, usize),
+        (dw, dh): (usize, usize),
+        ch: usize,
+        full: f32,
+    ) -> Self {
+        let axis = |n: usize, s: usize| -> Vec<(usize, usize, f32)> {
+            (0..n)
+                .map(|k| {
+                    let pos = (k as f64 + 0.5) * s as f64 / n as f64 - 0.5;
+                    let base = pos.floor();
+                    let i0 = (base.max(0.0) as usize).min(s - 1);
+                    let i1 = ((base + 1.0).max(0.0) as usize).min(s - 1);
+                    (i0, i1, (pos - base) as f32)
+                })
+                .collect()
+        };
+        Self {
+            source,
+            sw,
+            dw,
+            ch,
+            full,
+            cols: axis(dw, sw),
+            rows: axis(dh, sh),
+        }
+    }
+}
+
+impl Rows for Mesh<'_> {
+    type Band = BilinearBand;
+
+    fn band(&self) -> BilinearBand {
+        let wide = self.sw * self.ch;
+        BilinearBand {
+            rows: [vec![0.0; wide], vec![0.0; wide]],
+            held: [usize::MAX; 2],
+            out: vec![0.0; self.dw * self.ch],
+        }
+    }
+
+    fn row<'b>(&self, band: &'b mut BilinearBand, y: usize) -> &'b mut [f32] {
+        let ch = self.ch;
+        let (y0, y1, v) = self.rows[y];
+        for r in [y0, y1] {
+            let slot = r & 1;
+            if band.held[slot] != r {
+                self.source.fetch(r, &mut band.rows[slot]);
+                band.held[slot] = r;
+            }
+        }
+        let top = &band.rows[y0 & 1];
+        let bottom = &band.rows[y1 & 1];
+        let alpha = (ch == 2 || ch == 4).then_some(ch - 1);
+        let luma = |p: &[f32]| -> f32 {
+            if ch >= 3 {
+                0.212_656 * p[0] + 0.715_158 * p[1] + 0.072_186 * p[2]
+            } else {
+                p[0]
+            }
+        };
+        let vacant = 1e-6 * self.full;
+        for (px, &(x0, x1, u)) in band.out.chunks_exact_mut(ch).zip(&self.cols) {
+            let a = &top[x0 * ch..x0 * ch + ch];
+            let b = &top[x1 * ch..x1 * ch + ch];
+            let c = &bottom[x0 * ch..x0 * ch + ch];
+            let d = &bottom[x1 * ch..x1 * ch + ch];
+            let along_ad = (luma(a) - luma(d)).abs() < (luma(b) - luma(c)).abs();
+            let plane = |a: f32, b: f32, c: f32, d: f32| -> f32 {
+                if along_ad {
+                    if u >= v {
+                        a + (b - a) * u + (d - b) * v
+                    } else {
+                        a + (c - a) * v + (d - c) * u
+                    }
+                } else if u + v <= 1.0 {
+                    a + (b - a) * u + (c - a) * v
+                } else {
+                    d + (c - d) * (1.0 - u) + (b - d) * (1.0 - v)
+                }
+            };
+            match alpha {
+                None => {
+                    for (i, o) in px.iter_mut().enumerate() {
+                        *o = plane(a[i], b[i], c[i], d[i]);
+                    }
+                }
+                Some(ai) => {
+                    // Colour weighted by coverage; where none reaches
+                    // the pixel, the unweighted colour.
+                    let cover = plane(a[ai], b[ai], c[ai], d[ai]);
+                    for i in 0..ai {
+                        px[i] = if cover > vacant {
+                            plane(a[i] * a[ai], b[i] * b[ai], c[i] * c[ai], d[i] * d[ai]) / cover
+                        } else {
+                            plane(a[i], b[i], c[i], d[i])
+                        };
+                    }
+                    px[ai] = cover;
+                }
+            }
+        }
+        &mut band.out
+    }
+}
+
 /// Round one row of `f32` codes into its storage: nearest code, clamped
 /// to the depth's full scale for integer words; binary32 as it is.
 #[inline]

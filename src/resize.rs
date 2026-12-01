@@ -13,7 +13,7 @@
 
 use crate::layout::{self, PlaneGeometry, SampleKind};
 use crate::resize_stream::{
-    Bilinear, Contribs, Prep, RowSource, Rows, Samples, Separable, Transfer, pack_row,
+    Bilinear, Contribs, Mesh, Prep, RowSource, Rows, Samples, Separable, Transfer, pack_row,
 };
 use crate::{PixelFilter, VideoStreamParams};
 use oxideav_core::{Error, PixelFormat, VideoFrame, VideoPlane};
@@ -967,6 +967,41 @@ fn exact_box_table(dst_len: usize, src_len: usize) -> Contribs {
         table.ends.push(table.taps.len());
     }
     table
+}
+
+/// Mesh interpolation of a packed grey / grey + alpha / RGB / RGBA
+/// plane to `new_w × new_h`, in the plane's own storage.
+pub(crate) fn mesh_interpolate(
+    input: &VideoFrame,
+    params: VideoStreamParams,
+    new_w: u32,
+    new_h: u32,
+) -> Result<VideoFrame, Error> {
+    let fmt = params.format;
+    let (Some(kind), Some(src_g)) = (
+        layout::sample_kind(fmt),
+        layout::plane_geometry(fmt, 0, params.width, params.height),
+    ) else {
+        return Err(Error::unsupported(format!(
+            "oxideav-image-filter: AdaptiveResize does not take {fmt:?}"
+        )));
+    };
+    let plane = &input.planes[0];
+    let (dw, dh) = (new_w as usize, new_h as usize);
+    // The mesh weights colour by coverage itself (the diagonal is
+    // chosen on the unweighted colour), so the job carries no alpha.
+    let job = PlaneJob::new(plane, src_g, kind, None, false);
+    let mesh = Mesh::new(
+        job.source(),
+        (src_g.width as usize, src_g.height as usize),
+        (dw, dh),
+        job.ch,
+        job.full,
+    );
+    Ok(VideoFrame {
+        pts: input.pts,
+        planes: vec![job.finish(&mesh, None, (dw, dh))],
+    })
 }
 
 /// The exact box average of every plane to `new_w × new_h` (planes of a
