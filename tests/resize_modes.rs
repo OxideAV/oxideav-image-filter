@@ -590,3 +590,170 @@ fn sample_offset_selects_the_pixel_inside_each_block() {
         16
     );
 }
+
+/// Every resizing operation gives the same bytes at every thread
+/// budget, on opaque, translucent (with vacant pixels), deep, float and
+/// planar pictures, in both directions of scale.
+#[test]
+fn every_resize_operation_is_identical_at_every_thread_budget() {
+    use oxideav_core::ExecutionContext;
+    use oxideav_image_filter::{Interpolation, Scale, with_execution_context};
+    let (w, h) = (67u32, 53u32);
+    let mut pictures: Vec<(PixelFormat, VideoFrame)> = vec![
+        (PixelFormat::Rgb24, noise(w, h, 3, 1)),
+        (PixelFormat::Rgb48Le, noise(w, h, 6, 2)),
+        (PixelFormat::RgbaF32Le, float_noise(w, h, 4, 3)),
+        (PixelFormat::Gray16Le, noise(w, h, 2, 4)),
+    ];
+    // Translucent with fully transparent pixels.
+    let mut rgba = noise(w, h, 4, 5);
+    for (i, px) in rgba.planes[0]
+        .data
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        if i % 7 < 3 {
+            px[3] = 0;
+        }
+    }
+    pictures.push((PixelFormat::Rgba, rgba));
+    // Planar 4:2:0.
+    let (cw, chh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut yuv = noise(w, h, 1, 6);
+    yuv.planes.push(noise(cw, chh, 1, 7).planes.remove(0));
+    yuv.planes.push(noise(cw, chh, 1, 8).planes.remove(0));
+    pictures.push((PixelFormat::Yuv420P, yuv));
+
+    type Make = fn(u32, u32) -> Box<dyn ImageFilter>;
+    let filters: [(&str, Make); 9] = [
+        ("lanczos", |w, h| {
+            Box::new(Resize::new(w, h).with_filter(ResampleFilter::Lanczos))
+        }),
+        ("area", |w, h| {
+            Box::new(Resize::new(w, h).with_interpolation(Interpolation::Area))
+        }),
+        ("bicubic", |w, h| {
+            Box::new(Resize::new(w, h).with_interpolation(Interpolation::Bicubic))
+        }),
+        ("bilinear", |w, h| {
+            Box::new(Resize::new(w, h).with_interpolation(Interpolation::Bilinear))
+        }),
+        ("nearest", |w, h| {
+            Box::new(Resize::new(w, h).with_interpolation(Interpolation::Nearest))
+        }),
+        ("thumbnail", |w, h| Box::new(Thumbnail::new(w, h))),
+        ("scale", |w, h| Box::new(Scale::new(w, h))),
+        ("sample", |w, h| Box::new(Sample::new(w, h))),
+        ("adaptive", |w, h| Box::new(AdaptiveResize::new(w, h))),
+    ];
+    for (fmt, frame) in &pictures {
+        for (name, make) in &filters {
+            // 13 : 1 / 5 : 1 (every thumbnail stage), 3.5 : 1, mixed, enlarged.
+            for (tw, th) in [(5u32, 4u32), (13, 10), (19, 15), (40, 90), (150, 101)] {
+                let filter = make(tw, th);
+                let p = params(*fmt, w, h);
+                if !filter.accepted_pixel_formats().contains(fmt) {
+                    continue;
+                }
+                let serial = filter.apply(frame, p).unwrap();
+                for threads in [2usize, 3, 8] {
+                    let ctx = ExecutionContext::with_threads(threads);
+                    let par = with_execution_context(&ctx, || filter.apply(frame, p)).unwrap();
+                    for (a, b) in serial.planes.iter().zip(&par.planes) {
+                        assert_eq!(
+                            a.data, b.data,
+                            "{name} {fmt:?} to {tw}x{th} at {threads} threads"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The box average is exact in both directions and takes planar and
+/// deep layouts in their own storage.
+#[test]
+fn scale_is_the_exact_box_average_at_every_depth() {
+    use oxideav_image_filter::Scale;
+    // 4 → 9 enlargement of a 16-bit ramp: output k covers [4k/9, 4(k+1)/9).
+    let src: Vec<u16> = vec![1000, 5000, 20000, 65535];
+    let frame = VideoFrame {
+        pts: None,
+        planes: vec![VideoPlane {
+            stride: 8,
+            data: src.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        }],
+    };
+    let out = Scale::new(9, 1)
+        .apply(&frame, params(PixelFormat::Gray16Le, 4, 1))
+        .unwrap();
+    for (k, c) in out.planes[0].data.as_chunks::<2>().0.iter().enumerate() {
+        let (a, b) = (k as f64 * 4.0 / 9.0, (k as f64 + 1.0) * 4.0 / 9.0);
+        let mut want = 0.0;
+        for (i, &v) in src.iter().enumerate() {
+            let share = (b.min(i as f64 + 1.0) - a.max(i as f64)).max(0.0);
+            want += share * v as f64;
+        }
+        want /= b - a;
+        let got = u16::from_le_bytes(*c) as f64;
+        assert!((got - want).abs() <= 0.51, "sample {k}: {got} vs {want}");
+    }
+    // 3 : 1 reduction of planar 4:2:0: every plane the mean of its blocks.
+    let luma: Vec<u8> = (0..12 * 6).map(|i| (i * 3 % 251) as u8).collect();
+    let chroma: Vec<u8> = (0..6 * 3).map(|i| (i * 13 % 251) as u8).collect();
+    let yuv = VideoFrame {
+        pts: None,
+        planes: vec![
+            VideoPlane {
+                stride: 12,
+                data: luma.clone(),
+            },
+            VideoPlane {
+                stride: 6,
+                data: chroma.clone(),
+            },
+            VideoPlane {
+                stride: 6,
+                data: chroma.clone(),
+            },
+        ],
+    };
+    let out = Scale::new(4, 2)
+        .apply(&yuv, params(PixelFormat::Yuv420P, 12, 6))
+        .unwrap();
+    assert_eq!(out.planes[0].data.len(), 8);
+    assert_eq!(out.planes[1].data.len(), 2);
+    for y in 0..2 {
+        for x in 0..4 {
+            let mut sum = 0u32;
+            for j in 0..3 {
+                for i in 0..3 {
+                    sum += luma[(y * 3 + j) * 12 + x * 3 + i] as u32;
+                }
+            }
+            let want = (sum as f64 / 9.0).round();
+            let got = out.planes[0].data[y * 4 + x] as f64;
+            assert!((got - want).abs() <= 1.0, "luma {x},{y}: {got} vs {want}");
+        }
+    }
+    // A float value above 1 is kept; a constant stays constant.
+    let hdr: Vec<u8> = (0..7 * 5).flat_map(|_| 4.25f32.to_le_bytes()).collect();
+    let f = VideoFrame {
+        pts: None,
+        planes: vec![VideoPlane {
+            stride: 28,
+            data: hdr,
+        }],
+    };
+    for (tw, th) in [(3u32, 2u32), (16, 11)] {
+        let out = Scale::new(tw, th)
+            .apply(&f, params(PixelFormat::GrayF32Le, 7, 5))
+            .unwrap();
+        for c in out.planes[0].data.as_chunks::<4>().0 {
+            assert!((f32::from_le_bytes(*c) - 4.25).abs() < 2e-6);
+        }
+    }
+}
