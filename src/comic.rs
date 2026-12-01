@@ -89,7 +89,7 @@ impl Comic {
 
 impl PixelFilter for Comic {
     fn accepted_formats(&self) -> &'static [oxideav_core::PixelFormat] {
-        crate::layout::PACKED_RGB
+        crate::layout::PACKED_RGB_DEEP
     }
 
     fn apply_pixels(
@@ -97,6 +97,78 @@ impl PixelFilter for Comic {
         input: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
+        if crate::deep::is_float(params.format) {
+            let radius = self.smooth_radius.max(1) as i32;
+            // The range sigma and the edge threshold are on the 8-bit scale.
+            let sigma = self.colour_sigma.max(1.0) / 255.0;
+            let n = self.levels.max(2) as f32;
+            let threshold = self.edge_threshold as f32;
+            let ink = [
+                self.ink_color[0] as f32 / 255.0,
+                self.ink_color[1] as f32 / 255.0,
+                self.ink_color[2] as f32 / 255.0,
+            ];
+            return crate::deep::run(input, params, move |img| {
+                let (w, h, ch) = (img.width() as usize, img.height() as usize, img.channels());
+                let mut out = img.clone();
+                if w == 0 || h == 0 {
+                    return Ok(out);
+                }
+                let src = img.samples();
+                let luma: Vec<f32> = src
+                    .chunks_exact(ch)
+                    .map(|px| (299.0 * px[0] + 587.0 * px[1] + 114.0 * px[2]) * (255.0 / 1000.0))
+                    .collect();
+                let luma = &luma;
+                crate::exec::par_rows(out.samples_mut(), w * ch, |y, row| {
+                    for (x, px) in row.chunks_exact_mut(ch).enumerate() {
+                        // Ink where the Sobel magnitude of the original
+                        // luma reaches the threshold (edges replicated).
+                        let (xm, xp) = (x.saturating_sub(1), (x + 1).min(w - 1));
+                        let (ym, yp) = (y.saturating_sub(1), (y + 1).min(h - 1));
+                        let l = |yy: usize, xx: usize| luma[yy * w + xx];
+                        let gx = -l(ym, xm) - 2.0 * l(y, xm) - l(yp, xm)
+                            + l(ym, xp)
+                            + 2.0 * l(y, xp)
+                            + l(yp, xp);
+                        let gy = -l(ym, xm) - 2.0 * l(ym, x) - l(ym, xp)
+                            + l(yp, xm)
+                            + 2.0 * l(yp, x)
+                            + l(yp, xp);
+                        if (gx * gx + gy * gy).sqrt().min(255.0) >= threshold {
+                            px[..3].copy_from_slice(&ink);
+                            continue;
+                        }
+                        // Range-weighted mean of the window, then the
+                        // band of `levels` it falls in.
+                        let centre = [px[0], px[1], px[2]];
+                        let mut acc = [0f32; 3];
+                        let mut wsum = 0f32;
+                        for dy in -radius..=radius {
+                            let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                            for dx in -radius..=radius {
+                                let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                                let p = &src[(yy * w + xx) * ch..][..3];
+                                let dc = (p[0] - centre[0]).powi(2)
+                                    + (p[1] - centre[1]).powi(2)
+                                    + (p[2] - centre[2]).powi(2);
+                                let wt = (-dc / (2.0 * sigma * sigma)).exp();
+                                acc[0] += p[0] * wt;
+                                acc[1] += p[1] * wt;
+                                acc[2] += p[2] * wt;
+                                wsum += wt;
+                            }
+                        }
+                        for (v, a) in px[..3].iter_mut().zip(acc) {
+                            let mean = a / wsum.max(1e-6);
+                            let band = (mean * 255.0 * n / 256.0).floor().clamp(0.0, n - 1.0);
+                            *v = band / (n - 1.0);
+                        }
+                    }
+                });
+                Ok(out)
+            });
+        }
         let (bpp, has_alpha) = match params.format {
             PixelFormat::Rgb24 => (3usize, false),
             PixelFormat::Rgba => (4usize, true),

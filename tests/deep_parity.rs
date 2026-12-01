@@ -122,6 +122,11 @@ fn tolerance(name: &str) -> (i32, f32) {
         "Kuwahara" => (255, 0.15),
         // Hysteresis thresholds on a magnitude the 8-bit path rounds.
         "Canny" => (255, 0.05),
+        // The ink mask is a threshold on a Sobel magnitude: the 8-bit
+        // path truncates its luma to a code and rounds the magnitude,
+        // so a pixel whose magnitude sits on the threshold is inked on
+        // one path and posterised on the other.
+        "Toon" => (255, 0.05),
         // The 8-bit height field truncates its luma to a code before the
         // normal is taken, so small gradients tilt the normal by a code.
         "Shade(color)" => (8, 0.15),

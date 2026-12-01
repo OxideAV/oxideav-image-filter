@@ -89,12 +89,17 @@ impl Sketch {
 
 impl PixelFilter for Sketch {
     fn accepted_formats(&self) -> &'static [oxideav_core::PixelFormat] {
-        crate::layout::CLASSIC
+        crate::layout::CLASSIC_DEEP
     }
 
-    /// Collapses every input to a single-plane `Gray8` picture.
-    fn output_format(&self, _input: oxideav_core::PixelFormat) -> oxideav_core::PixelFormat {
-        oxideav_core::PixelFormat::Gray8
+    /// Collapses every input to a single-plane grey picture: `Gray8`
+    /// from an 8-bit input, `GrayF32Le` from a float one.
+    fn output_format(&self, input: oxideav_core::PixelFormat) -> oxideav_core::PixelFormat {
+        if crate::deep::is_float(input) {
+            oxideav_core::PixelFormat::GrayF32Le
+        } else {
+            oxideav_core::PixelFormat::Gray8
+        }
     }
 
     fn apply_pixels(
@@ -102,6 +107,35 @@ impl PixelFilter for Sketch {
         input: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
+        if crate::deep::is_float(params.format) {
+            // The same three steps on the unrounded luma: directional
+            // Gaussian blur, Sobel `|gx| + |gy|`, inverted. The gradient
+            // is clipped at full scale as the 8-bit one is at 255.
+            let (radius, sigma, angle) = (self.radius, self.sigma, self.angle_degrees);
+            return crate::deep::run(input, params, move |img| {
+                let grey = crate::laplacian::luma_float(&img);
+                let (w, h) = (grey.width() as usize, grey.height() as usize);
+                let blurred = motion_blur_luma_float(grey.samples(), w, h, radius, sigma, angle);
+                let mut out = crate::deep::FloatImage::new(grey.width(), grey.height(), 1);
+                let o = out.samples_mut();
+                o.fill(1.0);
+                if w >= 3 && h >= 3 {
+                    for y in 1..h - 1 {
+                        for x in 1..w - 1 {
+                            let p = |dy: usize, dx: usize| blurred[(y + dy - 1) * w + x + dx - 1];
+                            let gx = -p(0, 0) + p(0, 2) - 2.0 * p(1, 0) + 2.0 * p(1, 2) - p(2, 0)
+                                + p(2, 2);
+                            let gy = -p(0, 0) - 2.0 * p(0, 1) - p(0, 2)
+                                + p(2, 0)
+                                + 2.0 * p(2, 1)
+                                + p(2, 2);
+                            o[y * w + x] = 1.0 - (gx.abs() + gy.abs()).min(1.0);
+                        }
+                    }
+                }
+                Ok(out)
+            });
+        }
         if !is_supported_format(params.format) {
             return Err(Error::unsupported(format!(
                 "oxideav-image-filter: Sketch does not yet handle {:?}",
@@ -232,6 +266,56 @@ fn motion_blur_luma(
             out[y * w + x] = acc.round().clamp(0.0, 255.0) as u8;
         }
     }
+    out
+}
+
+/// [`motion_blur_luma`] on unrounded samples.
+fn motion_blur_luma_float(
+    luma: &[f32],
+    w: usize,
+    h: usize,
+    radius: u32,
+    sigma: f32,
+    angle: f32,
+) -> Vec<f32> {
+    if w == 0 || h == 0 || radius == 0 || sigma <= 0.0 {
+        return luma.to_vec();
+    }
+    let r = radius as i32;
+    let two_s2 = 2.0 * sigma * sigma;
+    let mut taps: Vec<f32> = (-r..=r)
+        .map(|t| (-(t as f32 * t as f32) / two_s2).exp())
+        .collect();
+    let sum: f32 = taps.iter().sum();
+    if sum > 0.0 {
+        for t in taps.iter_mut() {
+            *t /= sum;
+        }
+    }
+    let (sin_t, cos_t) = angle.to_radians().sin_cos();
+    // The source offset of every tap, once (the 8-bit path rounds
+    // `x + t·cos` per pixel; with integer `x` that is `x + round(t·cos)`
+    // away from exact halves).
+    let steps: Vec<(f32, f32, f32)> = taps
+        .iter()
+        .enumerate()
+        .map(|(i, &wt)| {
+            let t = (i as i32 - r) as f32;
+            (t * cos_t, t * sin_t, wt)
+        })
+        .collect();
+    let mut out = vec![0.0f32; w * h];
+    crate::exec::par_rows(&mut out, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for &(dx, dy, wt) in &steps {
+                let sx = ((x as f32 + dx).round() as i32).clamp(0, w as i32 - 1) as usize;
+                let sy = ((y as f32 + dy).round() as i32).clamp(0, h as i32 - 1) as usize;
+                acc += wt * luma[sy * w + sx];
+            }
+            *o = acc;
+        }
+    });
     out
 }
 

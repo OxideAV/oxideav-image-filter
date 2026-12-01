@@ -102,12 +102,17 @@ impl HoughCircles {
 
 impl PixelFilter for HoughCircles {
     fn accepted_formats(&self) -> &'static [oxideav_core::PixelFormat] {
-        crate::layout::CLASSIC
+        crate::layout::CLASSIC_DEEP
     }
 
-    /// Collapses every input to a single-plane `Gray8` picture.
-    fn output_format(&self, _input: oxideav_core::PixelFormat) -> oxideav_core::PixelFormat {
-        oxideav_core::PixelFormat::Gray8
+    /// Collapses every input to a single-plane grey picture: `Gray8`
+    /// from an 8-bit input, `GrayF32Le` from a float one.
+    fn output_format(&self, input: oxideav_core::PixelFormat) -> oxideav_core::PixelFormat {
+        if crate::deep::is_float(input) {
+            oxideav_core::PixelFormat::GrayF32Le
+        } else {
+            oxideav_core::PixelFormat::Gray8
+        }
     }
 
     fn apply_pixels(
@@ -115,6 +120,25 @@ impl PixelFilter for HoughCircles {
         input: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
+        if crate::deep::is_float(params.format) {
+            // The edge map from the unrounded luma (Sobel `|gx| + |gy|`
+            // against the threshold on the 8-bit scale), then the same
+            // accumulator; the mask comes back as 0.0 / 1.0.
+            return crate::deep::run(input, params, |img| {
+                let grey = crate::laplacian::luma_float(&img);
+                let (w, h) = (grey.width() as usize, grey.height() as usize);
+                let edges = sobel_edges_float(grey.samples(), w, h, self.edge_threshold as f32);
+                let mask = self.detect(&edges, w, h);
+                crate::deep::FloatImage::from_samples(
+                    grey.width(),
+                    grey.height(),
+                    1,
+                    mask.iter()
+                        .map(|&m| if m != 0 { 1.0 } else { 0.0 })
+                        .collect(),
+                )
+            });
+        }
         if !is_supported_format(params.format) {
             return Err(Error::unsupported(format!(
                 "oxideav-image-filter: HoughCircles does not yet handle {:?}",
@@ -123,32 +147,58 @@ impl PixelFilter for HoughCircles {
         }
         let w = params.width as usize;
         let h = params.height as usize;
+        let edges: Vec<bool> = if w == 0 || h == 0 {
+            Vec::new()
+        } else {
+            let luma = build_luma(input, params)?;
+            sobel_magnitude(&luma, w, h)
+                .iter()
+                .map(|&m| m >= self.edge_threshold)
+                .collect()
+        };
+        Ok(VideoFrame {
+            pts: input.pts,
+            planes: vec![VideoPlane {
+                stride: w,
+                data: self.detect(&edges, w, h),
+            }],
+        })
+    }
+}
+
+/// The Sobel edge map of an unrounded luma plane: `|gx| + |gy|` on the
+/// 8-bit scale at or above `threshold` (the border ring has no
+/// gradient).
+fn sobel_edges_float(luma: &[f32], w: usize, h: usize, threshold: f32) -> Vec<bool> {
+    let mut out = vec![threshold <= 0.0; w * h];
+    if w < 3 || h < 3 {
+        return out;
+    }
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let p = |dy: usize, dx: usize| luma[(y + dy - 1) * w + x + dx - 1] * 255.0;
+            let gx = -p(0, 0) + p(0, 2) - 2.0 * p(1, 0) + 2.0 * p(1, 2) - p(2, 0) + p(2, 2);
+            let gy = -p(0, 0) - 2.0 * p(0, 1) - p(0, 2) + p(2, 0) + 2.0 * p(2, 1) + p(2, 2);
+            out[y * w + x] = gx.abs() + gy.abs() >= threshold;
+        }
+    }
+    out
+}
+
+impl HoughCircles {
+    /// Vote the edge pixels into the accumulator, keep the strongest
+    /// peaks and draw them: a `w × h` mask of 0 / 255.
+    fn detect(&self, edges: &[bool], w: usize, h: usize) -> Vec<u8> {
         let mut out_data = vec![0u8; w * h];
         if w == 0 || h == 0 {
-            return Ok(VideoFrame {
-                pts: input.pts,
-                planes: vec![VideoPlane {
-                    stride: w,
-                    data: out_data,
-                }],
-            });
+            return out_data;
         }
         let min_r = self.min_radius.max(1) as i32;
         let max_r = self.max_radius.max(self.min_radius.max(1)) as i32;
         if max_r < min_r {
-            return Ok(VideoFrame {
-                pts: input.pts,
-                planes: vec![VideoPlane {
-                    stride: w,
-                    data: out_data,
-                }],
-            });
+            return out_data;
         }
         let r_count = (max_r - min_r + 1) as usize;
-
-        // Step 1: build luma + Sobel.
-        let luma = build_luma(input, params)?;
-        let mag = sobel_magnitude(&luma, w, h);
 
         // Step 2: precompute Bresenham circle offsets for each radius.
         let mut offsets_per_r: Vec<Vec<(i32, i32)>> = Vec::with_capacity(r_count);
@@ -160,7 +210,7 @@ impl PixelFilter for HoughCircles {
         let mut acc = vec![0u32; r_count * w * h];
         for y in 0..h {
             for x in 0..w {
-                if mag[y * w + x] < self.edge_threshold {
+                if !edges[y * w + x] {
                     continue;
                 }
                 for (ri, offsets) in offsets_per_r.iter().enumerate() {
@@ -209,13 +259,7 @@ impl PixelFilter for HoughCircles {
             }
         }
 
-        Ok(VideoFrame {
-            pts: input.pts,
-            planes: vec![VideoPlane {
-                stride: w,
-                data: out_data,
-            }],
-        })
+        out_data
     }
 }
 

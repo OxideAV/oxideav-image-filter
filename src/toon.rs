@@ -72,7 +72,7 @@ impl Toon {
 
 impl PixelFilter for Toon {
     fn accepted_formats(&self) -> &'static [oxideav_core::PixelFormat] {
-        crate::layout::PACKED_RGB
+        crate::layout::PACKED_RGB_DEEP
     }
 
     fn apply_pixels(
@@ -80,6 +80,55 @@ impl PixelFilter for Toon {
         input: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
+        if crate::deep::is_float(params.format) {
+            let (levels, threshold, ink) =
+                (self.levels.max(2), self.edge_threshold, self.edge_color);
+            return crate::deep::run(input, params, move |mut img| {
+                let (w, h, ch) = (img.width() as usize, img.height() as usize, img.channels());
+                // Luma on the 8-bit scale, unrounded.
+                let luma: Vec<f32> = img
+                    .samples()
+                    .chunks_exact(ch)
+                    .map(|px| (77.0 * px[0] + 150.0 * px[1] + 29.0 * px[2]) * (255.0 / 256.0))
+                    .collect();
+                let n = levels as f32;
+                let ink = [
+                    ink[0] as f32 / 255.0,
+                    ink[1] as f32 / 255.0,
+                    ink[2] as f32 / 255.0,
+                ];
+                let luma = &luma;
+                crate::exec::par_rows(img.samples_mut(), (w * ch).max(1), |y, row| {
+                    for (x, px) in row.chunks_exact_mut(ch).enumerate() {
+                        let inner = w >= 3 && h >= 3 && x > 0 && y > 0 && x + 1 < w && y + 1 < h;
+                        let edge = inner && {
+                            let p = |yy: usize, xx: usize| luma[yy * w + xx];
+                            let gx = -p(y - 1, x - 1) - 2.0 * p(y, x - 1) - p(y + 1, x - 1)
+                                + p(y - 1, x + 1)
+                                + 2.0 * p(y, x + 1)
+                                + p(y + 1, x + 1);
+                            let gy = -p(y - 1, x - 1) - 2.0 * p(y - 1, x) - p(y - 1, x + 1)
+                                + p(y + 1, x - 1)
+                                + 2.0 * p(y + 1, x)
+                                + p(y + 1, x + 1);
+                            (gx * gx + gy * gy).sqrt().min(255.0) > threshold as f32
+                        };
+                        if edge {
+                            px[..3].copy_from_slice(&ink);
+                        } else {
+                            // The band a sample falls in, of `levels`
+                            // equal bands of the code range, mapped to
+                            // `levels` evenly spaced tones.
+                            for v in &mut px[..3] {
+                                let band = (*v * 255.0 * n / 256.0).floor().clamp(0.0, n - 1.0);
+                                *v = band / (n - 1.0);
+                            }
+                        }
+                    }
+                });
+                Ok(img)
+            });
+        }
         let (bpp, has_alpha) = match params.format {
             PixelFormat::Rgb24 => (3usize, false),
             PixelFormat::Rgba => (4, true),

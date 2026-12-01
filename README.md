@@ -1468,7 +1468,7 @@ a kernel averages colour across pixels of different coverage (`Blur`,
 `Sharpen`, `Unsharp`, `Resize` on the packed layouts, the distortions'
 EWA), the colour is weighted by it.
 
-181 of 188 catalogued filters take 16-bit and float pictures; the rest refuse a deep picture with a typed
+186 of 188 catalogued filters take 16-bit and float pictures; the rest refuse a deep picture with a typed
 `Unsupported` (never a silent narrowing). `tests/depth_support_table.rs`
 regenerates this table from the filters' own declarations and fails
 when a row here is out of date; `tests/depth_analytic.rs` and
@@ -1537,7 +1537,7 @@ sample directly.
 | `ColorBalance` | yes | yes | yes |  |
 | `ColorMatrix` | yes | yes | yes |  |
 | `Colorize` | yes | yes | yes |  |
-| `Comic` | yes | no | no | 8-bit only: built on an 8-bit luma edge map; float path not written yet (typed refusal) |
+| `Comic` | yes | yes | yes |  |
 | `Composite(self)` | yes | yes | yes |  |
 | `ConnectedComponents` | yes | yes | yes |  |
 | `ContrastStretch` | yes | yes | yes |  |
@@ -1588,8 +1588,8 @@ sample directly.
 | `Hable` | yes | yes | yes |  |
 | `Halftone` | yes | yes | yes |  |
 | `Heatmap` | yes | yes | yes |  |
-| `HoughCircles` | yes | no | no | 8-bit only: analysis on an 8-bit luma / edge map; float path not written yet (typed refusal) |
-| `HoughLines` | yes | no | no | 8-bit only: analysis on an 8-bit luma / edge map; float path not written yet (typed refusal) |
+| `HoughCircles` | yes | yes | yes |  |
+| `HoughLines` | yes | yes | yes |  |
 | `HslRotate` | yes | yes | yes |  |
 | `HslShift` | yes | yes | yes |  |
 | `Implode` | yes | yes | yes |  |
@@ -1643,7 +1643,7 @@ sample directly.
 | `Shear` | yes | yes | yes |  |
 | `SigmoidalContrast` | yes | yes | yes |  |
 | `SignedDistanceField` | yes | yes | yes |  |
-| `Sketch` | yes | no | no | 8-bit only: built on an 8-bit luma edge map; float path not written yet (typed refusal) |
+| `Sketch` | yes | yes | yes |  |
 | `Solarize` | yes | yes | yes |  |
 | `SplitTone` | yes | yes | yes |  |
 | `SparseColor` | yes | yes | yes |  |
@@ -1659,7 +1659,7 @@ sample directly.
 | `RangeThreshold` | yes | yes | yes |  |
 | `TiltShift` | yes | yes | yes |  |
 | `Tint` | yes | yes | yes |  |
-| `Toon` | yes | no | no | 8-bit only: built on an 8-bit luma edge map; float path not written yet (typed refusal) |
+| `Toon` | yes | yes | yes |  |
 | `Transpose` | yes | yes | yes |  |
 | `Transverse` | yes | yes | yes |  |
 | `Trim` | yes | yes | yes |  |
