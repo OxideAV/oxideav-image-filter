@@ -1,4 +1,4 @@
-//! Resize kernels against `magick` (ImageMagick 7.1.2 Q16-HDRI).
+//! Resize kernels against the `magick` binary (7.1.2 Q16-HDRI).
 //!
 //! Two layers of evidence:
 //!
@@ -175,7 +175,7 @@ fn filter_names_round_trip_and_aliases_parse() {
 /// `magick` on the path, or `None` (the live layer is then skipped).
 fn magick() -> Option<String> {
     let ok = Command::new("magick").arg("-version").output().ok()?;
-    // The reference build only (ImageMagick 7.1 Q16-HDRI): other builds
+    // The reference build only (7.1, Q16-HDRI): other builds
     // quantise between passes and drift from it.
     let v = String::from_utf8_lossy(&ok.stdout);
     (ok.status.success() && v.contains("ImageMagick 7.1") && v.contains("Q16-HDRI"))

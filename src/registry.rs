@@ -1170,7 +1170,7 @@ fn make_resize(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilt
         // Parametric cubics.
         Some("mitchell") | Some("mitchell-netravali") => Interpolation::Mitchell,
         Some("b-spline") | Some("bspline") | Some("cubic-b-spline") => Interpolation::BSpline,
-        // ImageMagick's `-filter` names (`robidoux`, `hann`, `lanczos-sharp`, …).
+        // The named filters (`robidoux`, `hann`, `lanczos-sharp`, …).
         Some(other) => match crate::ResampleFilter::from_name(other) {
             Some(f) => Interpolation::Filter(f),
             None => {
@@ -1178,18 +1178,18 @@ fn make_resize(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilt
                     "job: filter 'resize': unknown interpolation '{other}' \
                      (expected 'nearest', 'bilinear', 'bicubic', 'area', \
                      'lanczos' / 'lanczos2' / 'lanczos3', 'mitchell', 'b-spline', \
-                     or an ImageMagick filter name such as 'robidoux' or 'hann')"
+                     or a named filter such as 'robidoux' or 'hann')"
                 )));
             }
         },
     };
-    // `filter` names an ImageMagick filter outright (takes precedence).
+    // `filter` names a resize filter outright (takes precedence).
     let interp = match get_str("filter") {
         Some(name) => crate::ResampleFilter::from_name(name)
             .map(Interpolation::Filter)
             .ok_or_else(|| {
                 Error::invalid(format!(
-                    "job: filter 'resize': unknown filter '{name}' (an ImageMagick filter name)"
+                    "job: filter 'resize': unknown filter '{name}' (a resize filter name)"
                 ))
             })?,
         None => interp,
@@ -1209,7 +1209,7 @@ fn make_resize(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilt
     if let Some(name) = get_str("window") {
         let win = crate::ResampleFilter::from_name(name).ok_or_else(|| {
             Error::invalid(format!(
-                "job: filter 'resize': unknown window '{name}' (an ImageMagick filter name)"
+                "job: filter 'resize': unknown window '{name}' (a resize filter name)"
             ))
         })?;
         opts = opts.with_window(win);

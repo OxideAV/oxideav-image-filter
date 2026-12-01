@@ -103,11 +103,11 @@ pub enum Interpolation {
     /// The right choice when smoothness matters more than edge sharpness.
     /// Runs through the anti-aliasing separable driver.
     BSpline,
-    /// One of ImageMagick's named resize filters (`-filter`), tuned by
+    /// One of the named resize filters, tuned by
     /// [`Resize::with_filter_options`]. [`ResampleFilter::Point`] is the
     /// point-sampling path ([`Interpolation::Nearest`]); every other
-    /// filter runs through the separable driver with the shrink-side
-    /// widening and edge rule `magick` uses.
+    /// filter runs through the separable pipeline with the reduction-side
+    /// widening and the measured tap-range and edge rules.
     Filter(ResampleFilter),
 }
 
@@ -262,7 +262,7 @@ impl Resize {
         self
     }
 
-    /// Choose one of ImageMagick's named filters.
+    /// Choose one of the named filters.
     pub fn with_filter(mut self, filter: ResampleFilter) -> Self {
         self.interp = Interpolation::Filter(filter);
         self
@@ -1138,13 +1138,13 @@ fn area_table(dst_len: usize, src_len: usize, scale: f32) -> (Contribs, Vec<f32>
     (table, lengths)
 }
 
-/// ImageMagick's resize filter set — the names `-filter` takes. Each
+/// The named resize filter set. Each
 /// one is a weighting function (a box, a cubic, a Gaussian, a sinc, a
 /// jinc) with a support radius, optionally multiplied by a window
-/// function over that support. The shapes below were fixed against the
-/// `magick` binary (7.1.2 Q16-HDRI): a one-pixel impulse enlarged eight
-/// times gives the kernel sampled every eighth of a pixel, and every
-/// filter here matches that sample set to within `1e-7` (see
+/// function over that support. The shapes below were fixed against a
+/// black-box resizer: a one-pixel impulse enlarged eight times gives
+/// the kernel sampled every eighth of a pixel, and every filter here
+/// matches that sample set to within `2e-5` (see
 /// `tests/magick_resize.rs`).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1219,7 +1219,7 @@ pub enum ResampleFilter {
 }
 
 impl ResampleFilter {
-    /// Every filter, in ImageMagick's listing order.
+    /// Every filter, in the customary listing order.
     pub const ALL: &'static [ResampleFilter] = &[
         Self::Point,
         Self::Box,
@@ -1409,8 +1409,7 @@ impl ResampleFilter {
 /// Third zero of the jinc function, the support of [`ResampleFilter::Jinc`].
 const JINC_THIRD_ZERO: f32 = 3.238_315_5;
 
-/// Expert overrides of a [`ResampleFilter`] (ImageMagick's
-/// `-define filter:…` settings). Every field is optional; the defaults
+/// Expert overrides of a [`ResampleFilter`]. Every field is optional; the defaults
 /// reproduce the named filter exactly.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1589,9 +1588,9 @@ impl Shape {
     fn eval(self, x: f32) -> f32 {
         let a = x.abs();
         match self {
-            // Inclusive at the half-pixel edge: a 65 → 24 shrink puts a
-            // source centre exactly on the widened box's edge and magick
-            // counts it (measured 1/3 weight over three taps).
+            // Inclusive at the half-pixel edge: a 65 → 24 reduction puts
+            // a source centre exactly on the widened box's upper edge,
+            // where it counts (measured 1/3 weight over three taps).
             Shape::Box => {
                 if a <= 0.5 + 1e-5 {
                     1.0
