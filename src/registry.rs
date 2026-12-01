@@ -64,6 +64,19 @@ fn register_into(outer: &mut dyn FnMut(&str, oxideav_core::FilterFactory)) {
     sink("blur", Box::new(make_blur));
     sink("edge", Box::new(make_edge));
     sink("resize", Box::new(make_resize));
+    for (name, mode) in [
+        ("thumbnail", ResizeMode::Thumbnail),
+        ("sample", ResizeMode::Sample),
+        ("scale", ResizeMode::Scale),
+        ("adaptive-resize", ResizeMode::Adaptive),
+    ] {
+        sink(
+            name,
+            Box::new(move |params: &Value, inputs: &[PortSpec]| {
+                make_resize_mode(name, mode, params, inputs)
+            }),
+        );
+    }
     sink("ordered-dither", Box::new(make_ordered_dither));
     sink("distort-image", Box::new(make_distort_image));
     sink(
@@ -1041,18 +1054,110 @@ fn make_ordered_dither(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn St
     )))
 }
 
+/// The output extent of a resizing filter: `width` and `height` as they
+/// are, or a `geometry` request (`"50x50"`, `"50x50^"`, `"50%"`,
+/// `"1000@"`, with the `!` / `>` / `<` flags) resolved against the input
+/// port's extent.
+fn resize_extent(filter: &str, params: &Value, inputs: &[PortSpec]) -> Result<(u32, u32)> {
+    let p = params.as_object();
+    if let Some(g) = p.and_then(|m| m.get("geometry")) {
+        let text = g.as_str().ok_or_else(|| {
+            Error::invalid(format!(
+                "job: filter '{filter}': `geometry` must be a string"
+            ))
+        })?;
+        let geometry = crate::ResizeGeometry::parse(text).ok_or_else(|| {
+            Error::invalid(format!(
+                "job: filter '{filter}': `geometry` '{text}' is not a resize request \
+                 (expected forms like '640x480', '640', 'x480', '50%', '10000@', \
+                 with the flags '!', '^', '>', '<')"
+            ))
+        })?;
+        let (sw, sh) = match video_in_port(inputs).params {
+            PortParams::Video { width, height, .. } => (width, height),
+            _ => (0, 0),
+        };
+        if sw == 0 || sh == 0 {
+            return Err(Error::invalid(format!(
+                "job: filter '{filter}': `geometry` needs an input port with a known extent"
+            )));
+        }
+        return Ok(geometry.resolve(sw, sh));
+    }
+    let get_u32 = |k: &str| -> Result<u32> {
+        p.and_then(|m| m.get(k))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "job: filter '{filter}' needs unsigned `{k}` (or a `geometry` string)"
+                ))
+            })
+    };
+    Ok((get_u32("width")?, get_u32("height")?))
+}
+
+/// The resizing operations that are not a kernel choice of `resize`.
+#[derive(Clone, Copy)]
+enum ResizeMode {
+    Thumbnail,
+    Sample,
+    Scale,
+    Adaptive,
+}
+
+fn make_resize_mode(
+    name: &'static str,
+    mode: ResizeMode,
+    params: &Value,
+    inputs: &[PortSpec],
+) -> Result<Box<dyn StreamFilter>> {
+    let (w, h) = resize_extent(name, params, inputs)?;
+    let f: Box<dyn ImageFilter> = match mode {
+        ResizeMode::Thumbnail => Box::new(crate::Thumbnail::new(w, h)),
+        ResizeMode::Scale => Box::new(crate::Scale::new(w, h)),
+        ResizeMode::Adaptive => Box::new(crate::AdaptiveResize::new(w, h)),
+        ResizeMode::Sample => {
+            // `offset`: one fraction for both axes or `[x, y]`, 0.5 the centre.
+            let fraction = |v: &Value| -> Result<f32> {
+                v.as_f64()
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .map(|v| v as f32)
+                    .ok_or_else(|| {
+                        Error::invalid(format!(
+                            "job: filter '{name}': `offset` is a fraction in 0..=1 or a pair of them"
+                        ))
+                    })
+            };
+            let (ox, oy) = match params.as_object().and_then(|m| m.get("offset")) {
+                None => (0.5, 0.5),
+                Some(Value::Array(a)) if a.len() == 2 => (fraction(&a[0])?, fraction(&a[1])?),
+                Some(v) => {
+                    let o = fraction(v)?;
+                    (o, o)
+                }
+            };
+            Box::new(crate::Sample::new(w, h).with_offset(ox, oy))
+        }
+    };
+    let (w, h) = (w.max(1), h.max(1));
+    let in_port = video_in_port(inputs);
+    let out_port = match &in_port.params {
+        PortParams::Video {
+            format, time_base, ..
+        } => PortSpec::video("video", w, h, *format, *time_base),
+        _ => PortSpec::video("video", w, h, PixelFormat::Yuv420P, TimeBase::new(1, 30)),
+    };
+    Ok(Box::new(ImageFilterAdapter::new(f, in_port, out_port)))
+}
+
 fn make_resize(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilter>> {
     use crate::{Interpolation, Resize};
     let p = params.as_object();
     let get_u64 = |k: &str| p.and_then(|m| m.get(k)).and_then(|v| v.as_u64());
     let get_str = |k: &str| p.and_then(|m| m.get(k)).and_then(|v| v.as_str());
 
-    let w = get_u64("width")
-        .ok_or_else(|| Error::invalid("job: filter 'resize' needs unsigned `width`"))?
-        as u32;
-    let h = get_u64("height")
-        .ok_or_else(|| Error::invalid("job: filter 'resize' needs unsigned `height`"))?
-        as u32;
+    let (w, h) = resize_extent("resize", params, inputs)?;
     let interp = match get_str("interpolation") {
         Some("nearest") => Interpolation::Nearest,
         None | Some("bilinear") => Interpolation::Bilinear,
@@ -9704,6 +9809,92 @@ mod tests {
                 out.planes[0].data.iter().all(|&v| v == 120),
                 "interp={interp} did not preserve flat input: {:?}",
                 out.planes[0].data
+            );
+        }
+    }
+
+    #[test]
+    fn resize_modes_and_geometry_through_the_registry() {
+        let c = ctx();
+        let inputs = [gray_in_port(4, 4)];
+        // (name, params, expected output extent)
+        let cases = [
+            ("resize", json!({"geometry": "2x8"}), (2u32, 2u32)),
+            ("resize", json!({"geometry": "2x8!"}), (2, 8)),
+            (
+                "resize",
+                json!({"geometry": "6x8^", "filter": "lanczos"}),
+                (8, 8),
+            ),
+            ("resize", json!({"geometry": "50%"}), (2, 2)),
+            ("resize", json!({"geometry": "8x8>"}), (4, 4)),
+            ("thumbnail", json!({"width": 1, "height": 1}), (1, 1)),
+            ("thumbnail", json!({"geometry": "9"}), (9, 9)),
+            ("sample", json!({"width": 2, "height": 3}), (2, 3)),
+            (
+                "sample",
+                json!({"width": 2, "height": 2, "offset": 0.0}),
+                (2, 2),
+            ),
+            (
+                "sample",
+                json!({"geometry": "200%", "offset": [0.25, 1.0]}),
+                (8, 8),
+            ),
+            ("scale", json!({"width": 3, "height": 5}), (3, 5)),
+            ("adaptive-resize", json!({"width": 7, "height": 2}), (7, 2)),
+            ("adaptive-resize", json!({"geometry": "36@"}), (6, 6)),
+        ];
+        for (name, params, (w, h)) in cases {
+            let f = c
+                .filters
+                .make(name, &params, &inputs)
+                .unwrap_or_else(|e| panic!("{name} {params}: {e}"));
+            match &f.output_ports()[0].params {
+                PortParams::Video { width, height, .. } => {
+                    assert_eq!((*width, *height), (w, h), "{name} {params}: port extent")
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+            let out = run_one(f, gray_4x4(|_, _| 120));
+            assert_eq!(
+                out.planes[0].data.len(),
+                (w * h) as usize,
+                "{name} {params}"
+            );
+            assert!(
+                out.planes[0].data.iter().all(|&v| v == 120),
+                "{name} {params} did not preserve flat input"
+            );
+        }
+        // The sample offset picks the pixel inside each 2 × 2 block.
+        let pick = |offset: f64| {
+            let f = c
+                .filters
+                .make(
+                    "sample",
+                    &json!({"width": 2, "height": 2, "offset": offset}),
+                    &inputs,
+                )
+                .unwrap();
+            run_one(f, gray_4x4(|x, y| (y * 4 + x) as u8)).planes[0]
+                .data
+                .clone()
+        };
+        assert_eq!(pick(0.5), [0, 2, 8, 10]);
+        assert_eq!(pick(1.0), [5, 7, 13, 15]);
+        for (name, params) in [
+            ("resize", json!({"geometry": "nope"})),
+            ("resize", json!({"geometry": 5})),
+            ("resize", json!({"width": 2})),
+            ("thumbnail", json!({})),
+            ("sample", json!({"width": 2, "height": 2, "offset": 1.5})),
+            ("sample", json!({"width": 2, "height": 2, "offset": [0.5]})),
+            ("scale", json!({"height": 2})),
+        ] {
+            assert!(
+                c.filters.make(name, &params, &inputs).is_err(),
+                "{name} {params} must be rejected"
             );
         }
     }

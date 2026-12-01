@@ -53,7 +53,9 @@ fn picture(fmt: PixelFormat, w: u32, h: u32, seed: u8) -> VideoFrame {
 /// Parameters for the factories that need some.
 fn params_for(name: &str) -> Value {
     match name {
-        "resize" => json!({"width": 11, "height": 7}),
+        "resize" | "scale" | "adaptive-resize" => json!({"width": 11, "height": 7}),
+        "thumbnail" => json!({"geometry": "5x3"}),
+        "sample" => json!({"width": 11, "height": 7, "offset": [0.25, 0.75]}),
         "color-matrix" | "recolor" => json!({"matrix": [1, 0, 0, 0, 1, 0, 0, 0, 1]}),
         "crop" => json!({"x": 1, "y": 2, "width": 9, "height": 7}),
         "extent" => json!({"width": 20, "height": 20}),
