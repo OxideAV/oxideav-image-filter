@@ -92,7 +92,7 @@
 //! | Filter | Order | Pre-blur | Output | Notes |
 //! |--------|-------|----------|--------|-------|
 //! | [`Edge`](crate::Edge), [`Prewitt`](crate::prewitt::Prewitt), [`Scharr`](crate::scharr::Scharr), [`Roberts`](crate::roberts::Roberts) | 1st | none | Gray8 gradient magnitude | Classic 1st-derivative kernels. |
-//! | [`Laplacian`](crate::Laplacian) | 2nd | none | Gray8 `|response|` | Cheap 3×3 isotropic detector; noise-amplifying. |
+//! | [`Laplacian`](crate::Laplacian) | 2nd | none | Gray8 `\|response\|` | Cheap 3×3 isotropic detector; noise-amplifying. |
 //! | [`Canny`](crate::Canny) | 1st (+ NMS) | yes | Gray8 binary | Sobel + non-maximum suppression + hysteresis. |
 //! | [`FreiChen`](crate::FreiChen) | 1st (basis) | none | Gray8 cosine | 9-template orthonormal projection. |
 //! | **`LaplacianOfGaussian`** (this filter) | 2nd | yes (σ) | Gray8 magnitude OR binary zero-crossing | Marr–Hildreth 1980; isotropic + scale-selective. |

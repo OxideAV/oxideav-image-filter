@@ -6,7 +6,7 @@
 //! fast if either border swallows the whole image.
 //!
 //! Clean-room: this is a centred crop — the geometry alone determines
-//! the result, no resampling. Backed by [`Crop`](crate::crop::Crop) so
+//! the result, no resampling. Backed by [`Crop`] so
 //! YUV chroma alignment behaves identically.
 
 use crate::{Crop, ImageFilter, PixelFilter, VideoStreamParams};

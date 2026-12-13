@@ -19,7 +19,7 @@
 //!   coordinates of the original `(ox, oy)` after the warp).
 //!
 //! Internally we collapse the four steps into a single 2×3 affine
-//! matrix and run the existing [`Affine`](crate::Affine) implementation.
+//! matrix and run the existing [`Affine`] implementation.
 //! The matrix is built as
 //!
 //! ```text

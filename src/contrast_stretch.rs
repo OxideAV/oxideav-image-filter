@@ -7,7 +7,7 @@
 //! black, blow out 1% of the brightest pixels to white".
 //!
 //! Clean-room: standard cumulative-histogram cut-off algorithm.
-//! Differs from [`Normalize`] in:
+//! Differs from [`Normalize`](crate::normalize::Normalize) in:
 //!
 //! - `Normalize` defaults to `0.0/0.0` clip; `ContrastStretch` accepts
 //!   any percentages and treats `0.0` as "use the actual min/max".

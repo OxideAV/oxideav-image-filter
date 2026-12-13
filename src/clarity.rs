@@ -1,6 +1,6 @@
 //! Local-contrast boost ("clarity" in classical photo-editor terminology).
 //!
-//! Where [`Sharpen`](crate::sharpen::Sharpen) / [`Unsharp`](crate::unsharp::Unsharp)
+//! Where [`Sharpen`](crate::sharpen::Sharpen) / [`Unsharp`]
 //! use a small radius (single-digit pixels) to pop fine detail, "clarity"
 //! is the same unsharp-mask algorithm dialled to a *large* radius (tens
 //! of pixels) with a moderate amount. The net effect is a tonal "pop" of

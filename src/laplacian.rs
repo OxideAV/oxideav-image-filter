@@ -16,7 +16,7 @@
 //!
 //! # Pixel formats
 //!
-//! Same conventions as [`Edge`]: any supported input is collapsed to
+//! Same conventions as [`Edge`](crate::edge::Edge): any supported input is collapsed to
 //! a luma plane first, then the Laplacian is applied. Output is
 //! always `Gray8`.
 

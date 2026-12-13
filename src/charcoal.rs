@@ -5,7 +5,7 @@
 //! 1. Reduce input to a tight `Gray8` luma plane.
 //! 2. Optionally Gaussian-blur the luma plane in place (when
 //!    [`radius`](Charcoal::radius) > 0). The blur is separable with
-//!    sigma = `radius / 2` — the same heuristic used by [`Blur`].
+//!    sigma = `radius / 2` — the same heuristic used by [`Blur`](crate::blur::Blur).
 //!    A larger pre-blur softens fine texture so the Sobel pass picks
 //!    up only the larger structural edges, producing thicker strokes.
 //! 3. Apply a 3×3 Sobel edge magnitude (`|Gx| + |Gy|`).

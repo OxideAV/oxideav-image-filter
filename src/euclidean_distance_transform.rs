@@ -48,7 +48,7 @@
 //! `value >= threshold` test, or the inverted test when
 //! [`EuclideanDistanceTransform::invert`] is true) emit distance `0`;
 //! every other pixel emits the rounded Euclidean distance to the
-//! nearest foreground pixel, scaled by [`scale`](Self::scale) and
+//! nearest foreground pixel, scaled by [`scale`](crate::euclidean_distance_transform::EuclideanDistanceTransform::scale) and
 //! clamped to `[0, 255]`. Large empty regions saturate to `255`.
 //!
 //! Useful for stroke generation, contour rings, signed-distance-field

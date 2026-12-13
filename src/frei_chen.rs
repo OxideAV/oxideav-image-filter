@@ -108,7 +108,7 @@
 //! Processing*, 4th ed. (chapter on edge detection); Gonzalez & Woods,
 //! *Digital Image Processing*, 4th ed.; and Jähne, *Digital Image
 //! Processing*, 6th ed. The
-//! orthonormality is checked algebraically in the [`tests`] module
+//! orthonormality is checked algebraically in the `tests` module
 //! (the integer cross-products of any two distinct templates, divided
 //! by the product of their divisors squared, sum to zero, and each
 //! template's self-product divided by its divisor squared sums to one).

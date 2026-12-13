@@ -5,7 +5,7 @@
 //! orientation accuracy, and computational simplicity:
 //!
 //! - **Sobel** (3×3, weights `±1 ±2 ±1`) — the classical baseline,
-//!   matches [`Edge`].
+//!   matches [`Edge`](crate::edge::Edge).
 //! - **Prewitt** (3×3, weights `±1 ±1 ±1`) — slightly noisier than
 //!   Sobel but no central-pixel bias.
 //! - **Scharr** (3×3, weights `±3 ±10 ±3`) — better rotational symmetry
@@ -20,7 +20,7 @@
 //!
 //! Output is always a single-plane `Gray8` frame; the magnitude is
 //! computed as `|Gx| + |Gy|` (fast L1 approximation to L2), clamped to
-//! `[0, 255]`. Same input format coverage as [`Edge`] (Gray8 / Rgb24 /
+//! `[0, 255]`. Same input format coverage as [`Edge`](crate::edge::Edge) (Gray8 / Rgb24 /
 //! Rgba / planar YUV — RGB is reduced to a luma proxy first).
 
 use crate::{PixelFilter, VideoStreamParams};

@@ -33,7 +33,7 @@
 //!                ( x', fy(x', y) ).
 //! ```
 //!
-//! Both passes reuse the exact [`dt_1d_arg`] driver (the argmin variant
+//! Both passes reuse the exact `dt_1d_arg` driver (the argmin variant
 //! of the distance march), so the whole transform stays `O(d · N)` for
 //! an **exact** result. The `argmin` is exact for the same reason the
 //! distance is: the column pass loses no information the row pass needs,
@@ -289,7 +289,7 @@ impl PixelFilter for VoronoiTransform {
 /// few known samples (the feature sites), it fills the whole frame by
 /// extending each sample to its zone of influence.
 ///
-/// Built on the same exact [`feature_transform_2d`] as
+/// Built on the same exact `feature_transform_2d` as
 /// [`VoronoiTransform`], so it is `O(d · N)` and exact (the global
 /// nearest over an arbitrary seed set, not the local-window
 /// approximation of [`Crystallize`](crate::Crystallize)).

@@ -16,7 +16,7 @@
 //! Implemented as a 256-entry LUT for cheap repeat-application; the
 //! tone-channel routing (Y for YUV, RGB for packed RGB, alpha
 //! preserved on RGBA) is the same as for [`Gamma`](crate::Gamma) and
-//! friends — see [`apply_tone_lut`](crate::tonal_lut::apply_tone_lut).
+//! friends — see `apply_tone_lut`.
 
 use crate::{PixelFilter, VideoStreamParams, tonal_lut::apply_tone_lut};
 use oxideav_core::{Error, VideoFrame};

@@ -9,10 +9,10 @@
 //! anchor `North` ⇒ `x = (ow - iw) / 2, y = 0`; `South` ⇒
 //! `x = (ow - iw) / 2, y = oh - ih`; `Centre` ⇒
 //! `x = (ow - iw) / 2, y = (oh - ih) / 2`; etc. Padding outside the
-//! source rectangle uses [`background`](Self::background).
+//! source rectangle uses [`background`](crate::gravity_translate::GravityTranslate::background).
 //!
 //! Operates on `Gray8`, `Rgb24`, `Rgba`, and planar YUV — backed by
-//! the existing [`Extent`](crate::extent::Extent) pipeline so YUV
+//! the existing [`Extent`] pipeline so YUV
 //! chroma subsampling alignment matches.
 
 use crate::{ImageFilter, PixelFilter, VideoStreamParams, extent::Extent};

@@ -4,7 +4,7 @@
 //! `out = clamp(orig + (orig - blurred) * amount)`
 //!
 //! The blurred version is produced with the same separable Gaussian
-//! kernel used by [`Blur`](crate::Blur). The filter touches the luma
+//! kernel used by [`Blur`]. The filter touches the luma
 //! plane on YUV inputs (chroma is left alone) and every RGB channel on
 //! RGB/RGBA inputs.
 

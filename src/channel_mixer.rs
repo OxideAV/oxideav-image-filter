@@ -21,11 +21,11 @@
 //! - [`ChannelMixer::identity()`] — pass-through.
 //! - [`ChannelMixer::sepia_classic()`] — a popular sepia recipe that
 //!   touches the green and blue rows too.
-//! - [`ChannelMixer::from_color_matrix(m)`] — lift a 3×3 colour matrix
+//! - [`ChannelMixer::from_color_matrix(m)`](crate::channel_mixer::ChannelMixer::from_color_matrix) — lift a 3×3 colour matrix
 //!   into the 4×4 layout (alpha = identity).
 //!
 //! Operates on `Rgb24` / `Rgba`; YUV inputs return
-//! `Error::unsupported` (use [`ColorMatrix`] which is also RGB-only).
+//! `Error::unsupported` (use [`ColorMatrix`](crate::color_matrix::ColorMatrix) which is also RGB-only).
 
 use crate::{PixelFilter, VideoStreamParams};
 use oxideav_core::{Error, PixelFormat, VideoFrame, VideoPlane};

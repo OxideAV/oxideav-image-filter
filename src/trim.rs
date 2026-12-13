@@ -7,7 +7,7 @@
 //! — this matches the documented CLI behaviour when neither `-bordercolor`
 //! nor `-background` is set on the command line.
 //!
-//! Clean-room: detect the bbox, then call [`Crop`](crate::crop::Crop).
+//! Clean-room: detect the bbox, then call [`Crop`].
 //! Fuzz uses the maximum per-channel absolute difference (the
 //! `Chebyshev` / L-infinity distance) — straightforward and matches
 //! IM's `-fuzz N` semantics on `[0, 255]` channels.

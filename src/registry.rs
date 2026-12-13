@@ -36,7 +36,7 @@ use crate::{
 /// - r6 additions: `wave`, `spread`, `charcoal`, `convolve`,
 ///   `polar`, `depolar`.
 ///
-/// Also wired into [`oxideav_meta::register_all`] via the
+/// Also wired into `oxideav_meta::register_all` via the
 /// [`oxideav_core::register!`] macro below.
 pub fn register(ctx: &mut RuntimeContext) {
     register_into(&mut |name, factory| ctx.filters.register(name, factory));

@@ -46,8 +46,8 @@
 //!
 //! Always single-plane `Gray8` input + single-plane `Gray8` output of
 //! the same dimensions. The signed distance is in **input-pixel
-//! units**, multiplied by [`scale`](Self::scale), then biased by the
-//! neutral midpoint [`midpoint`](Self::midpoint) (default `128`) and
+//! units**, multiplied by [`scale`](crate::signed_distance_field::SignedDistanceField::scale), then biased by the
+//! neutral midpoint [`midpoint`](crate::signed_distance_field::SignedDistanceField::midpoint) (default `128`) and
 //! clamped to `[0, 255]`:
 //!
 //! ```text
@@ -56,7 +56,7 @@
 //!
 //! So an exactly-on-boundary pixel renders as `midpoint`; interior
 //! pixels darken below it and exterior pixels brighten above it
-//! (set [`invert`](Self::invert) to swap which intensity test is the
+//! (set [`invert`](crate::signed_distance_field::SignedDistanceField::invert) to swap which intensity test is the
 //! foreground, exactly as on the unsigned transform). A degenerate
 //! mask (all-foreground or all-background) has no boundary, so one of
 //! the two component distances saturates to `+∞`; the renderer clamps

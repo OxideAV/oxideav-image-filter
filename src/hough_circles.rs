@@ -21,7 +21,7 @@
 //! the call is `O(N_voters · (max_radius - min_radius + 1) · 2π · r̄)`.
 //!
 //! Pixel formats: same `Gray8` / `Rgb24` / `Rgba` / planar-YUV set as
-//! [`HoughLines`]; output is always single-plane `Gray8`.
+//! [`HoughLines`](crate::hough_lines::HoughLines); output is always single-plane `Gray8`.
 
 use crate::{PixelFilter, VideoStreamParams, is_supported_format};
 use oxideav_core::{Error, PixelFormat, VideoFrame, VideoPlane};

@@ -16,7 +16,7 @@
 //! 2. Re-scan the frame: the bucket centre is the inferred background.
 //!    Compute the bounding box of pixels that exceed `fuzz` per-channel
 //!    against this background (Chebyshev / L-infinity distance).
-//! 3. Delegate the actual cropping to [`Crop`](crate::Crop) so YUV
+//! 3. Delegate the actual cropping to [`Crop`] so YUV
 //!    chroma alignment matches `Trim`.
 //!
 //! When the bounding box covers the whole image (no detectable

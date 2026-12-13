@@ -14,8 +14,8 @@
 //!
 //! Pixels whose source location falls outside the image clamp to the
 //! nearest edge (no wrap, no fill colour). Convenience constructor
-//! [`ChromaticAberration::horizontal(n)`] offsets R by `+n` pixels and B
-//! by `-n` pixels along the X axis; [`ChromaticAberration::radial(n)`]
+//! [`ChromaticAberration::horizontal(n)`](crate::chromatic_aberration::ChromaticAberration::horizontal) offsets R by `+n` pixels and B
+//! by `-n` pixels along the X axis; `ChromaticAberration::radial(n)`
 //! offsets R outward / B inward along the radial direction from the
 //! image centre — also a common lens model.
 //!

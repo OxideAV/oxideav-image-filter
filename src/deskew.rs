@@ -22,7 +22,7 @@
 //!    (lots of "row-with-text" bins next to "row-with-whitespace" bins);
 //!    misaligned text smears its ink across more rows.
 //! 4. Apply the negative of the best angle to the input using the same
-//!    rotate-with-bilinear-fill path as [`Rotate`](crate::rotate::Rotate).
+//!    rotate-with-bilinear-fill path as [`Rotate`].
 //!
 //! Output dimensions match the rotated bounding box (same as `Rotate`).
 //! The background fill colour is configurable.

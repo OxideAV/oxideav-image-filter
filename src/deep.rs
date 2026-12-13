@@ -4,7 +4,7 @@
 //! `RgbF32Le` / `RgbaF32Le`, [`layout::FLOAT`]) natively gets every
 //! other deep layout — 16-bit words (`Rgb48Le`, `Rgba64Le`, `Gray16Le`,
 //! `Ya16Le`, the 10/12/14/16-bit planar YUV(A) and GBR(A) families) and
-//! the planar floats — through the **float hop** in [`crate::route`]:
+//! the planar floats — through the **float hop** in `crate::route`:
 //! the picture is converted to the first of `RgbaF32Le` / `RgbF32Le` /
 //! `GrayF32Le` the filter takes (a pure normalisation for the integer
 //! RGB / grey families, `code / (2^bits − 1)`; the matrix for YUV), the

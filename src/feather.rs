@@ -44,7 +44,7 @@
 //! ## Input / output
 //!
 //! - **`Rgba`** — the alpha channel is the coverage mask. A pixel is
-//!   foreground when `alpha >= threshold` (or, with [`invert`](Self::invert),
+//!   foreground when `alpha >= threshold` (or, with [`invert`](crate::feather::Feather::invert),
 //!   `alpha < threshold`). Output alpha becomes `round(255 · cov)`; the
 //!   RGB channels pass through unchanged. This feathers the matte edge of
 //!   a cut-out subject.

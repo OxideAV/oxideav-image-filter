@@ -35,7 +35,7 @@
 //! lower-envelope-of-parabolas march of §2 — see
 //! [`EuclideanDistanceTransform`](crate::EuclideanDistanceTransform)
 //! for the full derivation. The **only** difference is the seed: where
-//! the binary filter writes `0.0` or [`INF`], this filter writes a
+//! the binary filter writes `0.0` or `INF`, this filter writes a
 //! finite per-pixel cost
 //!
 //! ```text
