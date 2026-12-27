@@ -410,7 +410,7 @@ pub(crate) fn warp_bilinear(
 
 /// An RGBA colour in a `channels`-sample layout (grey takes the Rec. 601
 /// luma).
-fn colour_in_layout(rgba: [f32; 4], channels: usize) -> Px {
+pub(crate) fn colour_in_layout(rgba: [f32; 4], channels: usize) -> Px {
     match channels {
         1 => [FloatImage::luma(&rgba[..3]), 0.0, 0.0, 0.0],
         2 => [FloatImage::luma(&rgba[..3]), rgba[3], 0.0, 0.0],

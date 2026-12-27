@@ -861,6 +861,7 @@ pub mod unsharp;
 pub mod vibrance;
 pub mod vignette;
 pub mod vignette_soft;
+pub mod virtual_extent;
 pub mod watermark;
 pub mod wave;
 pub mod weighted_distance_transform;
@@ -1002,6 +1003,7 @@ pub use registry::register;
 pub use screens::SpotShape;
 pub use segment::Segment;
 pub use tone_auto::{AutoThreshold, AutoThresholdMethod, Clahe, LocalContrast, WhiteBalance};
+pub use virtual_extent::{VirtualExtent, WithVirtualPixel};
 // Internal: `oxideav_core::register!` dispatch shim re-export, not user-facing API.
 #[doc(hidden)]
 pub use registry::__oxideav_entry;

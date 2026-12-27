@@ -126,6 +126,7 @@ const CHANGES_EXTENT: &[&str] = &[
     "Scale",
     "AdaptiveResize",
     "LiquidRescale",
+    "VirtualExtent",
     "Thumbnail",
     "Shave",
     "Shear",

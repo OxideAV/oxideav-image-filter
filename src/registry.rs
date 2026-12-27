@@ -78,6 +78,8 @@ fn register_into(outer: &mut dyn FnMut(&str, oxideav_core::FilterFactory)) {
             }),
         );
     }
+    sink("virtual-extent", Box::new(make_virtual_extent));
+    sink("virtual-pixel", Box::new(make_virtual_pixel));
     sink("ordered-dither", Box::new(make_ordered_dither));
     sink("distort-image", Box::new(make_distort_image));
     sink(
@@ -1096,6 +1098,237 @@ fn resize_extent(filter: &str, params: &Value, inputs: &[PortSpec]) -> Result<(u
             })
     };
     Ok((get_u32("width")?, get_u32("height")?))
+}
+
+/// The `rule`, `margin` (one number or `[columns, rows]`) and
+/// `background` (`[r, g, b]` or `[r, g, b, a]`, each `0..=1`) of the
+/// virtual-pixel filters.
+fn virtual_extent_params(name: &str, params: &Value) -> Result<crate::VirtualExtent> {
+    let p = params.as_object();
+    let rule = p
+        .and_then(|m| m.get("rule"))
+        .and_then(|v| v.as_str())
+        .and_then(crate::VirtualPixel::from_name)
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "job: filter '{name}': `rule` names a virtual-pixel rule \
+                 ('edge', 'tile', 'mirror', 'black', 'white', 'gray', 'transparent', \
+                 'background', 'checkertile', 'horizontaltile', 'verticaltile', \
+                 'horizontaltileedge', 'verticaltileedge', 'random', 'dither')"
+            ))
+        })?;
+    let bad_margin = || {
+        Error::invalid(format!(
+            "job: filter '{name}': `margin` is a whole number of pixels or `[columns, rows]`"
+        ))
+    };
+    let whole = |v: &Value| -> Result<u32> {
+        v.as_u64()
+            .filter(|&n| n <= 1 << 14)
+            .map(|n| n as u32)
+            .ok_or_else(bad_margin)
+    };
+    let (mx, my) = match p.and_then(|m| m.get("margin")) {
+        Some(Value::Array(a)) if a.len() == 2 => (whole(&a[0])?, whole(&a[1])?),
+        Some(v) => {
+            let n = whole(v)?;
+            (n, n)
+        }
+        None => return Err(bad_margin()),
+    };
+    let mut extent = crate::VirtualExtent::new(rule, 0).with_margins(mx, my);
+    if let Some(v) = p.and_then(|m| m.get("background")) {
+        let c: Vec<f32> = v
+            .as_array()
+            .filter(|a| a.len() == 3 || a.len() == 4)
+            .and_then(|a| {
+                a.iter()
+                    .map(|x| x.as_f64().filter(|x| x.is_finite()).map(|x| x as f32))
+                    .collect()
+            })
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "job: filter '{name}': `background` is `[r, g, b]` or `[r, g, b, a]`"
+                ))
+            })?;
+        extent = extent.with_background([c[0], c[1], c[2], c.get(3).copied().unwrap_or(1.0)]);
+    }
+    Ok(extent)
+}
+
+/// `virtual-extent`: the picture grown by a margin of virtual pixels —
+/// `{"rule": "mirror", "margin": 8}`.
+fn make_virtual_extent(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilter>> {
+    let extent = virtual_extent_params("virtual-extent", params)?;
+    let in_port = video_in_port(inputs);
+    let out_port = match &in_port.params {
+        PortParams::Video {
+            format,
+            width,
+            height,
+            time_base,
+        } => {
+            let (w, h) = extent.output_extent(*width, *height);
+            PortSpec::video("video", w, h, *format, *time_base)
+        }
+        _ => in_port.clone(),
+    };
+    Ok(Box::new(ImageFilterAdapter::new(
+        Box::new(extent),
+        in_port,
+        out_port,
+    )))
+}
+
+/// `virtual-pixel`: another registered filter run under a virtual-pixel
+/// rule — `{"rule": "tile", "margin": 4, "filter": "blur", "params":
+/// {"radius": 4}}`. The picture is grown by the margin under the rule,
+/// the named filter is planned for and run on the grown picture, and
+/// its output is cut back. The named filter must keep the picture's
+/// extent and layout.
+fn make_virtual_pixel(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilter>> {
+    const NAME: &str = "virtual-pixel";
+    let extent = virtual_extent_params(NAME, params)?;
+    let p = params.as_object();
+    let inner_name = p
+        .and_then(|m| m.get("filter"))
+        .and_then(|v| v.as_str())
+        .filter(|n| *n != NAME)
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "job: filter '{NAME}': `filter` names the filter to run under the rule"
+            ))
+        })?;
+    let inner_params = p
+        .and_then(|m| m.get("params"))
+        .cloned()
+        .unwrap_or(Value::Object(Default::default()));
+    let in_port = video_in_port(inputs);
+    let PortParams::Video {
+        format,
+        width,
+        height,
+        time_base,
+    } = in_port.params.clone()
+    else {
+        return Err(Error::invalid(format!(
+            "job: filter '{NAME}': needs a video input port"
+        )));
+    };
+    let (gw, gh) = extent.output_extent(width, height);
+    // The layout the grown picture is in (a palette picture grows as
+    // the colours it shows).
+    let layout = extent.output_pixel_format(format).unwrap_or(format);
+    let grown_port = PortSpec::video(in_port.name.clone(), gw, gh, layout, time_base);
+    // The named filter's factory, planned for the grown picture.
+    let mut found = None;
+    register_into(&mut |name, factory| {
+        if name == inner_name && found.is_none() {
+            found = Some(factory);
+        }
+    });
+    let factory = found.ok_or_else(|| {
+        Error::invalid(format!(
+            "job: filter '{NAME}': unknown filter '{inner_name}'"
+        ))
+    })?;
+    let inner = factory(&inner_params, std::slice::from_ref(&grown_port))?;
+    let keeps = inner.input_ports().len() == 1
+        && matches!(
+            inner.output_ports(),
+            [PortSpec { params: PortParams::Video { format: f, width: w, height: h, .. }, .. }]
+                if (*f, *w, *h) == (layout, gw, gh)
+        );
+    if !keeps {
+        return Err(Error::unsupported(format!(
+            "job: filter '{NAME}': '{inner_name}' does not keep the picture's extent and layout, \
+             so a virtual-pixel rule does not apply to it"
+        )));
+    }
+    Ok(Box::new(EdgeRuled {
+        inner,
+        extent,
+        crop: crate::Crop::new(extent.margin.0, extent.margin.1, width, height),
+        outp: [PortSpec::video("video", width, height, layout, time_base)],
+        inp: [in_port],
+        plain: VideoStreamParams {
+            format,
+            width,
+            height,
+        },
+        grown: VideoStreamParams {
+            format: layout,
+            width: gw,
+            height: gh,
+        },
+    }))
+}
+
+/// A registered filter between a grow-by-virtual-pixels step and a crop.
+struct EdgeRuled {
+    inner: Box<dyn StreamFilter>,
+    extent: crate::VirtualExtent,
+    crop: crate::Crop,
+    inp: [PortSpec; 1],
+    outp: [PortSpec; 1],
+    /// The picture as it arrives and leaves.
+    plain: VideoStreamParams,
+    /// The picture the inner filter sees.
+    grown: VideoStreamParams,
+}
+
+/// Holds what the inner filter emits until it is cut back.
+struct Held(Vec<(usize, Frame)>);
+
+impl FilterContext for Held {
+    fn emit(&mut self, output_port: usize, frame: Frame) -> Result<()> {
+        self.0.push((output_port, frame));
+        Ok(())
+    }
+}
+
+impl EdgeRuled {
+    fn forward(&self, ctx: &mut dyn FilterContext, held: Held) -> Result<()> {
+        for (port, frame) in held.0 {
+            let frame = match frame {
+                Frame::Video(v) => Frame::Video(self.crop.apply(&v, self.grown)?),
+                other => other,
+            };
+            ctx.emit(port, frame)?;
+        }
+        Ok(())
+    }
+}
+
+impl StreamFilter for EdgeRuled {
+    fn input_ports(&self) -> &[PortSpec] {
+        &self.inp
+    }
+    fn output_ports(&self) -> &[PortSpec] {
+        &self.outp
+    }
+    fn push(&mut self, ctx: &mut dyn FilterContext, port: usize, frame: &Frame) -> Result<()> {
+        if let Frame::StreamParams(event) = frame {
+            return check_planned_shape("virtual-pixel", self.plain, event, &[]);
+        }
+        let mut held = Held(Vec::new());
+        match frame {
+            Frame::Video(v) => {
+                let grown = self.extent.apply(v, self.plain)?;
+                self.inner.push(&mut held, port, &Frame::Video(grown))?;
+            }
+            other => self.inner.push(&mut held, port, other)?,
+        }
+        self.forward(ctx, held)
+    }
+    fn flush(&mut self, ctx: &mut dyn FilterContext) -> Result<()> {
+        let mut held = Held(Vec::new());
+        self.inner.flush(&mut held)?;
+        self.forward(ctx, held)
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.inner.reset()
+    }
 }
 
 /// The resizing operations that are not a kernel choice of `resize`.
@@ -9837,6 +10070,97 @@ mod tests {
                 out.planes[0].data.iter().all(|&v| v == 120),
                 "interp={interp} did not preserve flat input: {:?}",
                 out.planes[0].data
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_pixel_rules_through_the_registry() {
+        let c = ctx();
+        let inputs = [gray_in_port(4, 4)];
+        // Grown by a mirrored margin.
+        let f = c
+            .filters
+            .make(
+                "virtual-extent",
+                &json!({"rule": "mirror", "margin": [2, 1]}),
+                &inputs,
+            )
+            .unwrap();
+        assert!(matches!(
+            f.output_ports()[0].params,
+            PortParams::Video {
+                width: 8,
+                height: 6,
+                ..
+            }
+        ));
+        let out = run_one(f, gray_4x4(|x, y| (y * 4 + x) as u8));
+        assert_eq!(out.planes[0].data[..8], [1, 0, 0, 1, 2, 3, 3, 2]);
+        // A 3 × 3 box mean: under the tile rule every output pixel is
+        // the mean of the whole 3-periodic picture; under white the
+        // corner keeps four of its nine taps.
+        let mean = json!({"size": 3, "kernel": [1, 1, 1, 1, 1, 1, 1, 1, 1], "divisor": 9});
+        let run = |rule: &str, frame: VideoFrame, port: &[PortSpec]| {
+            let f = c
+                .filters
+                .make(
+                    "virtual-pixel",
+                    &json!({"rule": rule, "margin": 1, "filter": "convolve", "params": mean}),
+                    port,
+                )
+                .unwrap();
+            assert!(matches!(
+                f.output_ports()[0].params,
+                PortParams::Video {
+                    width: 4,
+                    height: 4,
+                    ..
+                }
+            ));
+            run_one(f, frame).planes[0].data.clone()
+        };
+        let plain = {
+            let f = c.filters.make("convolve", &mean, &inputs).unwrap();
+            run_one(f, gray_4x4(|x, _| x as u8 * 60)).planes[0]
+                .data
+                .clone()
+        };
+        assert_eq!(run("edge", gray_4x4(|x, _| x as u8 * 60), &inputs), plain);
+        let black = run("white", gray_4x4(|_, _| 0), &inputs);
+        assert_eq!(black[0], (5.0f32 * 255.0 / 9.0).round() as u8);
+        assert_eq!(black[5], 0);
+        let tiled = run("tile", gray_4x4(|x, _| x as u8 * 60), &inputs);
+        // Column 0 reads columns 3, 0, 1 → (180 + 0 + 60) / 3.
+        assert_eq!(tiled[0], 80);
+        assert_ne!(tiled[0], plain[0]);
+        for (params, what) in [
+            (json!({"rule": "tile", "margin": 1}), "no filter"),
+            (
+                json!({"rule": "nope", "margin": 1, "filter": "convolve", "params": mean}),
+                "unknown rule",
+            ),
+            (
+                json!({"rule": "tile", "filter": "convolve", "params": mean}),
+                "no margin",
+            ),
+            (
+                json!({"rule": "tile", "margin": 1, "filter": "no-such-filter"}),
+                "unknown filter",
+            ),
+            (
+                json!({"rule": "tile", "margin": 1, "filter": "resize",
+                       "params": {"width": 2, "height": 2}}),
+                "a filter that changes the extent",
+            ),
+            (
+                json!({"rule": "tile", "margin": 1, "filter": "virtual-pixel"}),
+                "itself",
+            ),
+        ] {
+            assert!(
+                c.filters.make("virtual-pixel", &params, &inputs).is_err(),
+                "{what} was accepted"
             );
         }
     }

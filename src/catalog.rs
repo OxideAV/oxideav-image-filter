@@ -70,7 +70,12 @@ pub fn all_single() -> Vec<Entry> {
             "WaveletDenoise",
             WaveletDenoise::new(0.05, 0.5).with_levels(2),
         ),
+        e("VirtualExtent", VirtualExtent::new(VirtualPixel::Mirror, 2)),
         e("WhiteBalance", WhiteBalance::new()),
+        e(
+            "WithVirtualPixel",
+            WithVirtualPixel::new(Blur::new(1), VirtualPixel::Tile, 1),
+        ),
         e("AutoLevel", AutoLevel::new()),
         e("AutoTrim", AutoTrim::new()),
         e("BarrelInverse", BarrelInverse::new(0.0, 0.0, 0.0, 1.0)),

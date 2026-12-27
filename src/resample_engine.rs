@@ -264,7 +264,6 @@ impl<'a> Source<'a> {
 
     /// The pixel at integer index `(x, y)`, virtual outside (any channel
     /// count; the unused tail is zero).
-    #[cfg(test)]
     pub(crate) fn at(&self, x: i64, y: i64) -> Px {
         let mut p = [0.0; MAX_CH];
         match self.ch {

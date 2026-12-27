@@ -67,7 +67,7 @@ a kernel averages colour across pixels of different coverage (`Blur`,
 `Sharpen`, `Unsharp`, `Resize` on the packed layouts, the distortions'
 EWA), the colour is weighted by it.
 
-187 of 189 catalogued filters take 16-bit and float pictures; the rest refuse a deep picture with a typed
+189 of 191 catalogued filters take 16-bit and float pictures; the rest refuse a deep picture with a typed
 `Unsupported` (never a silent narrowing). `tests/depth_support_table.rs`
 regenerates this table from the filters' own declarations and fails
 when a row here is out of date; `tests/depth_analytic.rs` and
@@ -109,7 +109,9 @@ sample directly.
 | `Segment` | yes | yes | yes |  |
 | `SelectiveBlur` | yes | yes | yes |  |
 | `WaveletDenoise` | yes | yes | yes |  |
+| `VirtualExtent` | yes | yes | yes |  |
 | `WhiteBalance` | yes | yes | yes |  |
+| `WithVirtualPixel` | yes | yes | yes |  |
 | `AutoLevel` | yes | yes | yes |  |
 | `AutoTrim` | yes | yes | yes |  |
 | `BarrelInverse` | yes | yes | yes |  |
@@ -342,7 +344,7 @@ from the start would get.
 convolution, transpose, compose and the overlay buffer (frames after
 the event equal those of a filter planned for the new shape);
 `tests/registry_truth.rs` drives every registered name through a size
-change and a layout change (447 re-planned cells, 77 typed refusals —
+change and a layout change (517 re-planned cells, 77 typed refusals —
 the composite family and the shape-matched two-input filters — and
 every announced shape equals the re-declared port and the next frame's
 geometry).

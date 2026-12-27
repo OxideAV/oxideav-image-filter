@@ -1108,3 +1108,79 @@ fn channel_fx_and_poly_match_magick() {
         worst(&got, &want)
     );
 }
+
+/// A neighbourhood filter under each virtual-pixel rule: a 5 × 5 box
+/// mean of `rose:` against `magick -virtual-pixel V -morphology
+/// Convolve`, compared at 8 bits (one code of rounding).
+#[test]
+fn a_window_under_each_virtual_pixel_rule_matches_magick() {
+    use oxideav_image_filter::{Convolve, VirtualPixel, WithVirtualPixel};
+    if !reference() {
+        eprintln!("magick not on the path: live comparison skipped");
+        return;
+    }
+    let src = magick(&["rose:", "-depth", "8", "rgb:-"]).unwrap();
+    let input = VideoFrame {
+        pts: None,
+        planes: vec![VideoPlane {
+            stride: 70 * 3,
+            data: src,
+        }],
+    };
+    let p = VideoStreamParams {
+        format: PixelFormat::Rgb24,
+        width: 70,
+        height: 46,
+    };
+    let kernel = format!("5x5: {}", vec!["0.04"; 25].join(","));
+    for rule in [
+        "edge",
+        "tile",
+        "mirror",
+        "black",
+        "white",
+        "gray",
+        "horizontaltileedge",
+        "verticaltileedge",
+        "checkertile",
+        "horizontaltile",
+        "verticaltile",
+        "background",
+    ] {
+        let want = magick(&[
+            "rose:",
+            "-background",
+            "#336699",
+            "-virtual-pixel",
+            rule,
+            "-morphology",
+            "Convolve",
+            &kernel,
+            "-depth",
+            "8",
+            "rgb:-",
+        ])
+        .unwrap();
+        let got = WithVirtualPixel::new(
+            Convolve::new(5, vec![0.04; 25]).unwrap(),
+            VirtualPixel::from_name(rule).unwrap(),
+            2,
+        )
+        .with_background([
+            0x33 as f32 / 255.0,
+            0x66 as f32 / 255.0,
+            0x99 as f32 / 255.0,
+            1.0,
+        ])
+        .apply(&input, p)
+        .unwrap();
+        let worst = got.planes[0]
+            .data
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(worst <= 1, "-virtual-pixel {rule}: off by {worst} codes");
+    }
+}

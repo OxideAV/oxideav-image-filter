@@ -1508,6 +1508,37 @@ horizon's steeper axis (a mapping of the caller's states its line with
 `ReverseMap::horizon`). `Resize` has no outside: its border reads the
 picture's own edge under every rule.
 
+**The same rules for every other filter.** A neighbourhood filter
+(blur, convolution, rank and morphology filters, spread, …) repeats the
+border pixel where its window leaves the picture. `WithVirtualPixel`
+runs any filter that keeps the picture's extent and layout under one of
+the 15 rules instead: the picture is grown by a margin read under the
+rule (`virtual_extent::extend`, or the `VirtualExtent` filter on its
+own), the filter runs on the grown picture, and the margin is cut off.
+With a margin at least as wide as the filter's reach the result is what
+the filter computes on an unbounded picture continued by the rule:
+
+```rust
+use oxideav_image_filter::deep::FloatImage;
+use oxideav_image_filter::{Blur, VirtualPixel, WithVirtualPixel};
+
+let picture = FloatImage::new(64, 48, 3);
+// A blur that wraps round the edges: a seamless tile stays seamless.
+let out = WithVirtualPixel::new(Blur::new(6).with_sigma(3.0), VirtualPixel::Tile, 6)
+    .apply_float(&picture)?;
+assert_eq!((out.width(), out.height()), (64, 48));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Through the registry: `virtual-pixel` with `{"rule": "tile", "margin":
+6, "filter": "blur", "params": {"radius": 6}}` plans the named filter
+for the grown picture and cuts its output back (a filter that changes
+the extent or the layout is refused); `virtual-extent` with `{"rule":
+"mirror", "margin": [8, 4]}` grows the picture. Nothing changes for a
+filter used without the wrapper. `tests/magick_ops.rs` holds a 5 × 5
+box mean under twelve rules to one 8-bit code of `magick -virtual-pixel
+V -morphology Convolve`.
+
 **Reading one position** (`PixelInterpolate`, 10 rules): `Nearest`,
 `Integer`, `Bilinear`, `Catrom` (bicubic), `Spline` (cubic B-spline),
 `Mesh` (the 2 × 2 cell split along its flatter diagonal, read from the
