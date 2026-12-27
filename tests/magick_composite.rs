@@ -134,33 +134,46 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
     }
 }
 
-/// Operators not yet matched on partial alpha (see the `composite`
-/// module docs): reported, not asserted. Every other operator is held to
-/// 45 dB.
-const APPROXIMATE: &[CompositeOp] = &[
+/// Operators defined here by their own mathematics because the
+/// validator build's result is degenerate (see the `composite` module
+/// docs): reported, not asserted. Every other operator is held to 45 dB.
+const OWN: &[CompositeOp] = &[
+    // Mid-grey on mid-grey comes out white in the validator.
     CompositeOp::SoftLight,
-    CompositeOp::DivideDst,
-    CompositeOp::DivideSrc,
-    CompositeOp::ModulusAdd,
-    CompositeOp::ModulusSubtract,
-    CompositeOp::HardMix,
-    CompositeOp::Reflect,
+    // An empty picture / a fully transparent one in the validator.
     CompositeOp::DarkenIntensity,
     CompositeOp::LightenIntensity,
-    CompositeOp::Bumpmap,
-    CompositeOp::Blend,
-    CompositeOp::Modulate,
-    CompositeOp::Blur,
-    CompositeOp::Distort,
-    CompositeOp::Displace,
+    // The validator weights the blue difference by a third.
     CompositeOp::Rmse,
-    CompositeOp::CopyBlack,
-    CompositeOp::Hue,
-    CompositeOp::Saturate,
-    CompositeOp::Luminize,
-    CompositeOp::Colorize,
+    // The validator ignores the threshold and the amount.
     CompositeOp::Threshold,
 ];
+
+/// Operators with a jump (a wrap or a threshold): where the two inputs
+/// sit exactly on it the side taken is rounding noise on both sides, so
+/// up to this many pixels (of 3220) may land on the other side.
+const JUMPS: &[CompositeOp] = &[
+    CompositeOp::HardMix,
+    CompositeOp::ModulusAdd,
+    CompositeOp::ModulusSubtract,
+];
+const JUMP_PIXELS: usize = 16;
+
+/// PSNR over the pixels left after dropping at most [`JUMP_PIXELS`]
+/// whose worst channel is off by more than a quarter of the range.
+fn psnr_off_the_jump(a: &[u8], b: &[u8]) -> f64 {
+    let far = |x: &[u8; 4], y: &[u8; 4]| x.iter().zip(y).any(|(&p, &q)| p.abs_diff(q) > 64);
+    let (a, b) = (a.as_chunks::<4>().0, b.as_chunks::<4>().0);
+    let jumps = a.iter().zip(b).filter(|(x, y)| far(x, y)).count();
+    let (mut ka, mut kb) = (Vec::new(), Vec::new());
+    for (x, y) in a.iter().zip(b) {
+        if jumps > JUMP_PIXELS || !far(x, y) {
+            ka.extend_from_slice(x);
+            kb.extend_from_slice(y);
+        }
+    }
+    psnr(&ka, &kb)
+}
 
 #[test]
 fn every_operator_matches_magick_on_partial_alpha_pictures() {
@@ -197,9 +210,13 @@ fn every_operator_matches_magick_on_partial_alpha_pictures() {
             "rgba:-",
         ]);
         let got = Composite::new(op).apply_two(&src, &dst, P).unwrap();
-        let db = psnr(&got.planes[0].data, &want);
+        let db = if JUMPS.contains(&op) {
+            psnr_off_the_jump(&got.planes[0].data, &want)
+        } else {
+            psnr(&got.planes[0].data, &want)
+        };
         report.push(format!("{:16} {db:6.1} dB", op.name()));
-        if db < 45.0 && !APPROXIMATE.contains(&op) {
+        if db < 45.0 && !OWN.contains(&op) {
             failures.push(format!("{} {db:.1} dB", op.name()));
         }
     }
@@ -214,6 +231,14 @@ fn every_operator_matches_magick_on_partial_alpha_pictures() {
             vec![0.5, 0.25, 0.25, 0.1],
             "0.5,0.25,0.25,0.1",
         ),
+        (CompositeOp::Modulate, vec![50.0], "50"),
+        (CompositeOp::Modulate, vec![150.0, 50.0], "150,50"),
+        (CompositeOp::Displace, vec![10.0], "10"),
+        (CompositeOp::Displace, vec![10.0, 4.0], "10x4"),
+        (CompositeOp::Distort, vec![12.0, 7.0], "12x7"),
+        (CompositeOp::Blur, vec![3.0], "3"),
+        (CompositeOp::Blur, vec![4.0, 1.5], "4x1.5"),
+        (CompositeOp::Blur, vec![5.0, 1.0, 30.0], "5x1+30"),
     ] {
         let want = run(&[
             dst_s,
@@ -233,7 +258,7 @@ fn every_operator_matches_magick_on_partial_alpha_pictures() {
             .unwrap();
         let db = psnr(&got.planes[0].data, &want);
         report.push(format!("{:16} args {define:14} {db:6.1} dB", op.name()));
-        if db < 45.0 && !APPROXIMATE.contains(&op) {
+        if db < 45.0 && !OWN.contains(&op) {
             failures.push(format!("{} args {define}: {db:.1} dB", op.name()));
         }
     }

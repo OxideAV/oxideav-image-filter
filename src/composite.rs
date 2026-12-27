@@ -27,19 +27,26 @@
 //!   blend before folding; these were fitted on a grid of `(Sc, Sa, Dc,
 //!   Da)` probes and are stated beside the code in `Composite::pixel`.
 //!
-//! Not yet matched (the operator runs, `tests/magick_composite.rs`
-//! reports its PSNR without asserting it): `SoftLight` (the validator's
-//! curve returns white for mid-grey on mid-grey; the piecewise
-//! soft-light curve it applies under the name `PegtopLight` is kept
-//! here for `SoftLight` too), `DivideDst` / `DivideSrc`, `ModulusAdd` /
-//! `ModulusSubtract`, `HardMix`, `Reflect`, `DarkenIntensity` /
-//! `LightenIntensity`, `Bumpmap`, `Blend` with arguments, and the
-//! colour-component / map / modulate family (`Hue`, `Saturate`,
-//! `Luminize`, `Colorize`, `Rmse`, `CopyBlack`, `Threshold`,
-//! `Displace`, `Distort`, `Blur`, `Modulate`). Their per-channel curves
-//! on opaque grey pictures match; what differs is how `magick` folds
-//! partial alpha and colour into each one, which the staged
-//! documentation does not describe.
+//! - `DivideDst` / `DivideSrc`, `ModulusAdd` / `ModulusSubtract`,
+//!   `Reflect`, `HardMix` and `Blend` fold partial alpha as measured on
+//!   the same probe grid (rules beside the code);
+//! - `Hue`, `Saturate`, `Luminize`, `Colorize` and `Modulate` work in the
+//!   hexagonal hue–chroma–luma model (chroma `max − min`, Rec. 601
+//!   luma) and do not blend the colour by coverage;
+//! - the map operators (`Displace`, `Distort`, `Blur`) take their scale
+//!   from the arguments, half the map's extent by default for the first
+//!   two.
+//!
+//! Five operators are defined here by their own mathematics, because the
+//! validator build's result is degenerate; the live test reports them
+//! without asserting: `SoftLight` (the validator returns white for
+//! mid-grey on mid-grey; the piecewise soft-light curve it applies under
+//! the name `PegtopLight` is kept for `SoftLight` too),
+//! `DarkenIntensity` / `LightenIntensity` (an empty picture and a fully
+//! transparent one there; here the whole pixel of lower / higher
+//! intensity), `Rmse` (the blue difference weighted by a third there;
+//! the root mean square of the three here) and `Threshold` (its
+//! arguments are ignored there).
 
 use crate::deep::{self, FloatImage};
 use crate::gravity_translate::Gravity;
@@ -120,7 +127,7 @@ pub enum CompositeOp {
     VividLight,
     /// Darken below half, lighten above.
     PinLight,
-    /// Vivid light thresholded to 0 or 1.
+    /// Vivid light thresholded to 0 or 1: white where `Sc + Dc > 1`.
     HardMix,
     /// Pegtop's soft light `(1 − 2Sc)·Dc² + 2·Sc·Dc`.
     PegtopLight,
@@ -132,7 +139,7 @@ pub enum CompositeOp {
     Stamp,
     /// `1 − (1 − Dc)² / Sc`.
     Freeze,
-    /// `Dc² / (1 − Sc)`.
+    /// `Sc² / (1 − Dc)`.
     Reflect,
     /// `1 − |1 − Sc − Dc|`.
     Negate,
@@ -140,23 +147,25 @@ pub enum CompositeOp {
     Interpolate,
     /// `A·Sc·Dc + B·Sc + C·Dc + D` with `A, B, C, D` from the args.
     Mathematics,
-    /// Weighted sum `Sc·a% + Dc·b%` (`Blend`; `Average` is 50/50).
+    /// Weighted sum `Sc·a% + Dc·b%` of the coverage-weighted pixels
+    /// (`Blend`; `Average` is 50/50).
     Blend,
     /// Alphas scaled by `a%` / `b%`, then `Over`.
     Dissolve,
     /// Root mean square of the channel differences.
     Rmse,
-    /// The darker pixel by intensity.
+    /// The whole pixel of lower intensity.
     DarkenIntensity,
-    /// The lighter pixel by intensity.
+    /// The whole pixel of higher intensity.
     LightenIntensity,
-    /// Hue of the source, saturation and lightness of the destination.
+    /// Hue of the source, chroma and luma of the destination (the
+    /// hexagonal hue–chroma–luma model).
     Hue,
-    /// Saturation of the source.
+    /// Chroma of the source, hue and luma of the destination.
     Saturate,
-    /// Lightness of the source.
+    /// Luma of the source, hue and chroma of the destination.
     Luminize,
-    /// Hue and saturation of the source.
+    /// Hue and chroma of the source, luma of the destination.
     Colorize,
     /// The source's red into the destination.
     CopyRed,
@@ -173,7 +182,8 @@ pub enum CompositeOp {
     CopyMagenta,
     /// Alias of [`Self::CopyBlue`] on an RGB picture.
     CopyYellow,
-    /// The source's intensity into every destination channel.
+    /// The source's black ink into the destination's; an RGB picture
+    /// has none, so the destination is returned.
     CopyBlack,
     /// Destination made transparent where the source matches it within
     /// the fuzz (args: fuzz, default `0`).
@@ -183,19 +193,26 @@ pub enum CompositeOp {
     /// Destination moved towards the source where they differ by more
     /// than the threshold (args: threshold, amount; default `0.05, 1`).
     Threshold,
-    /// Source as a displacement map: destination read at `(x + (Sr −
-    /// ½)·X, y + (Sg − ½)·Y)` (args: `X[xY]` in pixels, default `20`).
+    /// Source as a displacement map: destination read at `(x + (2·Sr −
+    /// 1)·X, y + (2·Sg − 1)·Y)`, bilinear over coverage-weighted
+    /// colour, the edge repeated (args: `X[, Y]` in pixels; by default
+    /// half the map's extent less one, so a full value reaches from
+    /// the centre to the edge). The map's alpha scales the result's.
     Displace,
-    /// Source as an absolute lookup map: destination read at `(Sr·W,
-    /// Sg·H)` (args as for `Displace`, scaling the map).
+    /// Source as an absolute lookup map: destination read at the map's
+    /// centre plus `((2·Sr − 1)·X, (2·Sg − 1)·Y)` (args and defaults as
+    /// for `Displace`).
     Distort,
-    /// Source as a variable blur map: a Gaussian of `σ = Sr·X` by
-    /// `Sg·Y` (args `X[xY]`, default `1`).
+    /// Source as a variable blur map: a Gaussian ellipse of deviations
+    /// `Sr·X` by `Sg·Y` pixels, each at least one half, turned by the
+    /// angle (args: `X[, Y[, degrees]]`; without arguments the
+    /// destination is returned).
     Blur,
     /// The source's intensity in every channel.
     Intensity,
-    /// Destination brightness / saturation modulated by the source's
-    /// intensity (args: brightness %, saturation %; default `100, 100`).
+    /// Destination luma moved by `brightness·(2·I(S) − 1)` and chroma
+    /// scaled by `saturation` (args: brightness %, saturation %; default
+    /// `100, 100`).
     Modulate,
 }
 
@@ -631,7 +648,12 @@ impl Composite {
                 let dpx = d.pixel(x, y);
                 let dp = [dpx[0], dpx[1], dpx[2], dpx[3]];
                 let r = if self.op.is_map() {
-                    map_ctx.sample(self.op, x, y, sp, dp)
+                    // A map says nothing outside its own extent.
+                    if inside {
+                        map_ctx.sample(self.op, x, y, sp, dp)
+                    } else {
+                        dp
+                    }
                 } else {
                     self.pixel(sp, dp)
                 };
@@ -711,13 +733,18 @@ impl Composite {
                 o
             }
             O::Blend => {
+                // The weighted sum of the premultiplied pixels, divided
+                // by the resulting alpha held to 1 (measured).
                 let a = self.arg(0, 50.0) / 100.0;
                 let b = self.arg(1, 100.0 - a * 100.0) / 100.0;
+                let alpha = (sa * a + da * b).clamp(0.0, 1.0);
                 let mut o = [0.0; 4];
-                for c in 0..3 {
-                    o[c] = s[c] * a + d[c] * b;
+                if alpha > 0.0 {
+                    for c in 0..3 {
+                        o[c] = ((s[c] * sa * a + d[c] * da * b) / alpha).clamp(0.0, 1.0);
+                    }
                 }
-                o[3] = (sa * a + da * b).min(1.0);
+                o[3] = alpha;
                 o
             }
             O::Dissolve => {
@@ -733,54 +760,54 @@ impl Composite {
                 // The larger alpha (measured).
                 [v, v, v, sa.max(da)]
             }
+            // The whole pixel (colour and alpha) whose intensity is the
+            // lower / the higher. Defined here: the validator build
+            // returns an empty picture for the first and a transparent
+            // one for the second.
             O::DarkenIntensity => {
-                // The pixel whose coverage-weighted intensity is lower,
-                // stored premultiplied; the smaller alpha (measured).
-                let (c, a) = if intensity(s) * sa < intensity(d) * da {
-                    (s, sa)
-                } else {
-                    (d, da)
-                };
-                [c[0] * a, c[1] * a, c[2] * a, sa.min(da)]
-            }
-            O::LightenIntensity => {
-                if intensity(s) * sa > intensity(d) * da {
+                if intensity(s) < intensity(d) {
                     s
                 } else {
                     d
                 }
             }
-            O::Hue | O::Saturate | O::Luminize | O::Colorize => {
-                let (hs, ss, ls) = rgb_to_hsl(s[0], s[1], s[2]);
-                let (hd, sd, ld) = rgb_to_hsl(d[0], d[1], d[2]);
-                let (h, sat, l) = match self.op {
-                    O::Hue => (hs, sd, ld),
-                    O::Saturate => (hd, ss, ld),
-                    O::Luminize => (hd, sd, ls),
-                    _ => (hs, ss, ld),
-                };
-                let (r, g, b) = hsl_to_rgb(h, sat, l);
-                let a = over_alpha(sa, da);
-                // Blend with the destination by the source's coverage.
-                let mut o = [0.0; 4];
-                for (c, v) in [r, g, b].into_iter().enumerate() {
-                    o[c] = if a > 0.0 {
-                        (v * sa + d[c] * da * (1.0 - sa)) / a
-                    } else {
-                        0.0
-                    };
+            O::LightenIntensity => {
+                if intensity(s) > intensity(d) {
+                    s
+                } else {
+                    d
                 }
-                o[3] = a;
-                o
+            }
+            // Hue, chroma and luma exchanged in the hexagonal
+            // hue–chroma–luma model (chroma `max − min`, Rec. 601 luma,
+            // the result clamped per channel). The colour is not blended
+            // by coverage: a transparent source leaves the destination, a
+            // transparent destination gives the source, anything else the
+            // exchanged colour under the larger alpha (measured).
+            O::Hue | O::Saturate | O::Luminize | O::Colorize => {
+                if sa <= 0.0 {
+                    return d;
+                }
+                if da <= 0.0 {
+                    return s;
+                }
+                let (hs, cs, ls) = rgb_to_hcl(s[0], s[1], s[2]);
+                let (hd, cd, ld) = rgb_to_hcl(d[0], d[1], d[2]);
+                let (h, chroma, l) = match self.op {
+                    O::Hue => (hs, cd, ld),
+                    O::Saturate => (hd, cs, ld),
+                    O::Luminize => (hd, cd, ls),
+                    _ => (hs, cs, ld),
+                };
+                let [r, g, b] = hcl_to_rgb(h, chroma, l);
+                [r, g, b, sa.max(da)]
             }
             O::CopyRed | O::CopyCyan => [s[0], d[1], d[2], da],
             O::CopyGreen | O::CopyMagenta => [d[0], s[1], d[2], da],
             O::CopyBlue | O::CopyYellow => [d[0], d[1], s[2], da],
             O::CopyAlpha => [d[0], d[1], d[2], sa],
-            O::CopyBlack => {
-                let i = intensity(s);
-                [i, i, i, da]
-            }
+            // An RGB picture has no black channel: nothing is copied.
+            O::CopyBlack => d,
             // The source's intensity becomes the destination's alpha
             // (measured).
             O::Intensity => [d[0], d[1], d[2], intensity(s)],
@@ -790,9 +817,14 @@ impl Composite {
                 if same { [d[0], d[1], d[2], 0.0] } else { d }
             }
             O::Bumpmap => {
-                // Colour and alpha alike are scaled (measured).
+                // Colour and alpha alike are scaled; under a transparent
+                // source only the alpha is (measured).
                 let i = intensity(s);
-                [d[0] * i, d[1] * i, d[2] * i, da * i]
+                if sa <= 0.0 {
+                    [d[0], d[1], d[2], da * i]
+                } else {
+                    [d[0] * i, d[1] * i, d[2] * i, da * i]
+                }
             }
             O::Threshold => {
                 let threshold = self.arg(0, 0.05);
@@ -810,16 +842,18 @@ impl Composite {
                 o
             }
             O::Modulate => {
-                // Approximate (the recipe is not staged): the source's
-                // intensity above / below mid-grey scales the destination's
-                // lightness and saturation by the percentages.
+                // In hue–chroma–luma: the destination's luma moved by
+                // `brightness · (2·I(S) − 1)` and its chroma scaled by
+                // `saturation`; a transparent source changes nothing
+                // (measured).
+                if sa <= 0.0 {
+                    return d;
+                }
                 let bright = self.arg(0, 100.0) / 100.0;
                 let satur = self.arg(1, 100.0) / 100.0;
-                let i = intensity(s) - 0.5;
-                let (h, sat, l) = rgb_to_hsl(d[0], d[1], d[2]);
-                let l = (l * (1.0 + 2.0 * i * bright)).clamp(0.0, 1.0);
-                let sat = (sat * (1.0 + 2.0 * i * satur)).clamp(0.0, 1.0);
-                let (r, g, b) = hsl_to_rgb(h, sat, l);
+                let (h, chroma, l) = rgb_to_hcl(d[0], d[1], d[2]);
+                let [r, g, b] =
+                    hcl_to_rgb(h, chroma * satur, l + bright * (2.0 * intensity(s) - 1.0));
                 [r, g, b, da]
             }
             O::Displace | O::Distort | O::Blur => d,
@@ -927,6 +961,64 @@ impl Composite {
                 };
                 o
             }
+            //   DivideDst: Sca / Dca + Sca(1 − Da) + Dca(1 − Sa); over a
+            //   zero destination the source on white, Sca + 1 − Sa.
+            //   DivideSrc: Dca / Sca + the same terms; 1 − Da over a zero
+            //   destination, white under a zero source.
+            O::DivideDst | O::DivideSrc => {
+                let mut o = [0.0; 4];
+                for c in 0..3 {
+                    let (sca, dca) = (s[c] * sa, d[c] * da);
+                    let terms = sca * (1.0 - da) + dca * (1.0 - sa);
+                    o[c] = if dca <= 0.0 {
+                        if self.op == O::DivideDst {
+                            sca + 1.0 - sa
+                        } else {
+                            1.0 - da
+                        }
+                    } else if self.op == O::DivideDst {
+                        sca / dca + terms
+                    } else if sca <= 0.0 {
+                        1.0
+                    } else {
+                        dca / sca + terms
+                    }
+                    .clamp(0.0, 1.0);
+                }
+                o[3] = over_alpha(sa, da);
+                o
+            }
+            //   ModulusAdd / ModulusSubtract: Sca ± Dca and Sa ± Da, each
+            //   wrapped into [0, 1); a whole colour wraps to 0, a whole
+            //   alpha of 1 or more stays 1.
+            O::ModulusAdd | O::ModulusSubtract => {
+                let sign = if self.op == O::ModulusAdd { 1.0 } else { -1.0 };
+                let mut o = [0.0; 4];
+                for c in 0..3 {
+                    o[c] = wrap_unit(s[c] * sa + sign * d[c] * da, 0.0);
+                }
+                o[3] = wrap_unit(sa + sign * da, 1.0);
+                o
+            }
+            //   Reflect: U · B(Sc, Dc) with B = Sc² / (1 − Dc) left
+            //   unclamped (1 on a full destination); the curve on the
+            //   alphas too, 0 under a transparent source.
+            O::Reflect => {
+                let a = over_alpha(sa, da);
+                let curve = |x: f32, y: f32| if y >= 1.0 { 1.0 } else { x * x / (1.0 - y) };
+                let mut o = [0.0; 4];
+                for c in 0..3 {
+                    let sc = if sa <= 0.0 { 0.0 } else { s[c] };
+                    let dc = if da <= 0.0 { 0.0 } else { d[c] };
+                    o[c] = (a * curve(sc, dc)).clamp(0.0, 1.0);
+                }
+                o[3] = if sa <= 0.0 {
+                    0.0
+                } else {
+                    curve(sa, da).clamp(0.0, 1.0)
+                };
+                o
+            }
             op => {
                 let a = over_alpha(sa, da);
                 let mut o = [0.0; 4];
@@ -954,11 +1046,9 @@ impl Composite {
                     .clamp(0.0, 1.0);
                 }
                 o[3] = match op {
-                    O::ModulusAdd => wrap(sa + da),
-                    O::ModulusSubtract => wrap(sa - da),
-                    // Interpolate and Reflect run their curve on the alphas
-                    // too (measured).
-                    O::Interpolate | O::Reflect => blend(op, sa, da, &self.args),
+                    // Interpolate runs its curve on the alphas too
+                    // (measured).
+                    O::Interpolate => blend(op, sa, da, &self.args),
                     _ => a,
                 };
                 o
@@ -1006,10 +1096,18 @@ fn over(s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
     o
 }
 
+/// `v` wrapped into `[0, 1)`. A value within rounding of a whole number
+/// counts as that number, which wraps to `whole` when it is 1 or more
+/// and to 0 otherwise — the wrap is discontinuous there, and binary32
+/// noise would otherwise pick the side.
 #[inline]
-fn wrap(v: f32) -> f32 {
-    let w = v.rem_euclid(1.0);
-    if v >= 1.0 && w == 0.0 { 1.0 } else { w }
+fn wrap_unit(v: f32, whole: f32) -> f32 {
+    let r = v.round();
+    if (v - r).abs() < 1e-6 {
+        if r >= 1.0 { whole } else { 0.0 }
+    } else {
+        v - v.floor()
+    }
 }
 
 /// Rec. 709 intensity of a straight RGBA pixel.
@@ -1047,12 +1145,9 @@ fn convention(op: CompositeOp) -> Convention {
         | O::MinusSrc
         | O::PegtopLight
         | O::Freeze
-        | O::Reflect
         | O::Mathematics => Convention::Divided,
-        O::Darken | O::DivideDst | O::DivideSrc => Convention::OnPremult,
-        O::Interpolate | O::ModulusAdd | O::ModulusSubtract | O::Negate | O::Exclusion => {
-            Convention::PremultOnly
-        }
+        O::Darken => Convention::OnPremult,
+        O::Interpolate | O::Negate | O::Exclusion => Convention::PremultOnly,
         _ => Convention::Premult,
     }
 }
@@ -1084,8 +1179,6 @@ fn blend_inner(op: CompositeOp, s: f32, d: f32, args: &[f32]) -> f32 {
         O::ColorBurn => color_burn(s, d),
         O::MinusDst => s - d,
         O::MinusSrc => d - s,
-        O::DivideDst => divide(s, d),
-        O::DivideSrc => divide(d, s),
         O::Exclusion => s + d - 2.0 * s * d,
         O::LinearBurn => s + d - 1.0,
         O::LinearDodge => s + d,
@@ -1104,11 +1197,13 @@ fn blend_inner(op: CompositeOp, s: f32, d: f32, args: &[f32]) -> f32 {
                 d.max(2.0 * s - 1.0)
             }
         }
+        // Vivid light thresholded at one half, which is `Sc + Dc > 1`;
+        // a full source is white over anything (measured).
         O::HardMix => {
-            if blend(O::VividLight, s, d, args) < 0.5 {
-                0.0
-            } else {
+            if s >= 1.0 || s + d > 1.0 + 1e-6 {
                 1.0
+            } else {
+                0.0
             }
         }
         // Measured on a 21 × 21 opaque grid: the validator's PegtopLight
@@ -1133,13 +1228,6 @@ fn blend_inner(op: CompositeOp, s: f32, d: f32, args: &[f32]) -> f32 {
                 0.0
             } else {
                 1.0 - (1.0 - s) * (1.0 - s) / d
-            }
-        }
-        O::Reflect => {
-            if d >= 1.0 {
-                1.0
-            } else {
-                s * s / (1.0 - d)
             }
         }
         O::Negate => 1.0 - (1.0 - s - d).abs(),
@@ -1203,129 +1291,207 @@ fn color_burn(s: f32, d: f32) -> f32 {
     }
 }
 
-#[inline]
-fn divide(num: f32, den: f32) -> f32 {
-    if den <= 0.0 {
-        if num <= 0.0 { 0.0 } else { 1.0 }
-    } else {
-        num / den
-    }
-}
-
-fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+/// Hue (in sextants, `[0, 6)`), chroma (`max − min`) and Rec. 601 luma
+/// of a colour: the hexagonal hue–chroma–luma model.
+fn rgb_to_hcl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
-    let l = (max + min) * 0.5;
-    let d = max - min;
-    if d <= 1e-6 {
-        return (0.0, 0.0, l);
-    }
-    let s = if l > 0.5 {
-        d / (2.0 - max - min)
-    } else {
-        d / (max + min)
-    };
-    let h = if max == r {
-        ((g - b) / d).rem_euclid(6.0)
+    let chroma = max - min;
+    let hue = if chroma <= 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / chroma).rem_euclid(6.0)
     } else if max == g {
-        (b - r) / d + 2.0
+        (b - r) / chroma + 2.0
     } else {
-        (r - g) / d + 4.0
+        (r - g) / chroma + 4.0
     };
-    (h / 6.0, s, l)
+    (hue, chroma, luma601(r, g, b))
 }
 
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
-    if s <= 0.0 {
-        return (l, l, l);
-    }
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
+/// The colour of a hue, chroma and luma, each channel clamped to
+/// `[0, 1]` (no gamut mapping).
+fn hcl_to_rgb(hue: f32, chroma: f32, luma: f32) -> [f32; 3] {
+    let x = chroma * (1.0 - (hue.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match (hue as i32).rem_euclid(6) {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
     };
-    let p = 2.0 * l - q;
-    let f = |t: f32| {
-        let t = t.rem_euclid(1.0);
-        if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        }
-    };
-    (f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0))
+    let m = luma - luma601(r, g, b);
+    [
+        (r + m).clamp(0.0, 1.0),
+        (g + m).clamp(0.0, 1.0),
+        (b + m).clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn luma601(r: f32, g: f32, b: f32) -> f32 {
+    0.298_839 * r + 0.586_811 * g + 0.114_350 * b
 }
 
 /// State for the map operators: the destination they read through the
-/// source and the map's scale arguments.
+/// source, the map's scale arguments and its centre on the destination.
 struct MapContext<'a> {
     dst: &'a FloatImage,
+    /// Horizontal / vertical scale: pixels of displacement at a full
+    /// map value (`Displace`, `Distort`), the standard deviation at a
+    /// full map value (`Blur`).
     sx: f32,
     sy: f32,
+    /// The map's centre on the destination (`Distort`).
+    centre: (f32, f32),
+    /// Cosine and sine of the blur ellipse's turn.
+    turn: (f32, f32),
+    /// `Blur` without arguments leaves the destination as it is.
+    identity: bool,
 }
 
 impl<'a> MapContext<'a> {
-    fn new(c: &Composite, dst: &'a FloatImage, _src: &FloatImage, _ox: i64, _oy: i64) -> Self {
-        let default = if c.op == CompositeOp::Blur { 1.0 } else { 20.0 };
-        let sx = c.arg(0, default);
-        let sy = c.arg(1, sx);
-        Self { dst, sx, sy }
+    fn new(c: &Composite, dst: &'a FloatImage, src: &FloatImage, ox: i64, oy: i64) -> Self {
+        // Half the map's extent by default: a full map value reaches
+        // from the centre to the edge (measured).
+        let half = (
+            (src.width().max(1) - 1) as f32 * 0.5,
+            (src.height().max(1) - 1) as f32 * 0.5,
+        );
+        let blur = c.op == CompositeOp::Blur;
+        let sx = c.arg(0, if blur { 0.0 } else { half.0 });
+        let sy = c.arg(
+            1,
+            if c.args.is_empty() && !blur {
+                half.1
+            } else {
+                sx
+            },
+        );
+        let angle = if blur {
+            c.arg(2, 0.0).to_radians()
+        } else {
+            0.0
+        };
+        Self {
+            dst,
+            sx,
+            sy,
+            centre: (ox as f32 + half.0, oy as f32 + half.1),
+            turn: (angle.cos(), angle.sin()),
+            identity: blur && sx <= 0.0 && sy <= 0.0,
+        }
+    }
+
+    /// The destination at the continuous position `(px, py)`: bilinear
+    /// over coverage-weighted colour, positions outside the picture
+    /// reading its edge.
+    fn lookup(&self, px: f32, py: f32) -> [f32; 4] {
+        let (w, h) = (self.dst.width() as i64, self.dst.height() as i64);
+        let px = if px.is_nan() {
+            0.0
+        } else {
+            px.clamp(0.0, (w - 1) as f32)
+        };
+        let py = if py.is_nan() {
+            0.0
+        } else {
+            py.clamp(0.0, (h - 1) as f32)
+        };
+        let (x0, y0) = (px.floor(), py.floor());
+        let (fx, fy) = (px - x0, py - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let mut acc = [0.0f32; 4];
+        for (dy, wy) in [(0, 1.0 - fy), (1, fy)] {
+            for (dx, wx) in [(0, 1.0 - fx), (1, fx)] {
+                let weight = wx * wy;
+                if weight <= 0.0 {
+                    continue;
+                }
+                let p = self
+                    .dst
+                    .pixel((x0 + dx).min(w - 1) as u32, (y0 + dy).min(h - 1) as u32);
+                let a = p[3] * weight;
+                acc[0] += p[0] * a;
+                acc[1] += p[1] * a;
+                acc[2] += p[2] * a;
+                acc[3] += a;
+            }
+        }
+        unpremultiply(acc)
     }
 
     fn sample(&self, op: CompositeOp, x: u32, y: u32, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
         match op {
+            // The destination read at an offset of `(Sr − ½, Sg − ½)`
+            // times twice the scale; the map's alpha scales the result's.
             CompositeOp::Displace => {
-                let px = x as f32 + (s[0] - 0.5) * self.sx;
-                let py = y as f32 + (s[1] - 0.5) * self.sy;
-                let mut o = [0.0f32; 4];
-                self.dst.bilinear_into(px, py, &mut o);
+                let mut o = self.lookup(
+                    x as f32 + (s[0] - 0.5) * 2.0 * self.sx,
+                    y as f32 + (s[1] - 0.5) * 2.0 * self.sy,
+                );
+                o[3] *= s[3];
                 o
             }
+            // The same offset taken from the map's centre instead of
+            // from the pixel: an absolute lookup.
             CompositeOp::Distort => {
-                let px = s[0] * self.sx;
-                let py = s[1] * self.sy;
-                let mut o = [0.0f32; 4];
-                self.dst.bilinear_into(px, py, &mut o);
+                let mut o = self.lookup(
+                    self.centre.0 + (s[0] - 0.5) * 2.0 * self.sx,
+                    self.centre.1 + (s[1] - 0.5) * 2.0 * self.sy,
+                );
+                o[3] *= s[3];
                 o
             }
+            // A Gaussian ellipse of deviations `Sr·X` by `Sg·Y` (at
+            // least half a pixel each), turned by the third argument,
+            // cut at three deviations; colour weighted by coverage.
             CompositeOp::Blur => {
-                let (sigx, sigy) = (s[0] * self.sx, s[1] * self.sy);
-                if sigx < 1e-3 && sigy < 1e-3 {
+                if self.identity {
                     return d;
                 }
-                let (rx, ry) = ((3.0 * sigx).ceil() as i64, (3.0 * sigy).ceil() as i64);
+                let (sigx, sigy) = ((s[0] * self.sx).max(0.5), (s[1] * self.sy).max(0.5));
+                let reach = (3.0 * sigx.max(sigy)).ceil().min(4096.0) as i64;
+                let (cos, sin) = self.turn;
+                let (ix, iy) = (1.0 / (sigx * sigx), 1.0 / (sigy * sigy));
                 let mut acc = [0.0f32; 4];
                 let mut wsum = 0.0f32;
-                for dy in -ry..=ry {
-                    for dx in -rx..=rx {
-                        let wx = if sigx < 1e-3 {
-                            if dx == 0 { 1.0 } else { 0.0 }
-                        } else {
-                            (-(dx * dx) as f32 / (2.0 * sigx * sigx)).exp()
-                        };
-                        let wy = if sigy < 1e-3 {
-                            if dy == 0 { 1.0 } else { 0.0 }
-                        } else {
-                            (-(dy * dy) as f32 / (2.0 * sigy * sigy)).exp()
-                        };
-                        let w = wx * wy;
-                        if w == 0.0 {
+                for dy in -reach..=reach {
+                    for dx in -reach..=reach {
+                        let (fx, fy) = (dx as f32, dy as f32);
+                        let (u, v) = (fx * cos + fy * sin, fy * cos - fx * sin);
+                        let q = u * u * ix + v * v * iy;
+                        if q > 9.0 {
                             continue;
                         }
-                        for (c, a) in acc.iter_mut().enumerate() {
-                            *a += w * self.dst.sample_clamped(x as i64 + dx, y as i64 + dy, c);
+                        let weight = (-0.5 * q).exp();
+                        let (px, py) = (x as i64 + dx, y as i64 + dy);
+                        let a = weight * self.dst.sample_clamped(px, py, 3);
+                        for (c, slot) in acc.iter_mut().take(3).enumerate() {
+                            *slot += a * self.dst.sample_clamped(px, py, c);
                         }
-                        wsum += w;
+                        acc[3] += a;
+                        wsum += weight;
                     }
                 }
-                acc.map(|v| v / wsum)
+                acc[3] /= wsum;
+                let n = 1.0 / wsum;
+                unpremultiply([acc[0] * n, acc[1] * n, acc[2] * n, acc[3]])
             }
             _ => d,
         }
+    }
+}
+
+/// A coverage-weighted sum back to straight colour (black when nothing
+/// is covered).
+#[inline]
+fn unpremultiply(p: [f32; 4]) -> [f32; 4] {
+    if p[3] <= 0.0 {
+        [0.0; 4]
+    } else {
+        [p[0] / p[3], p[1] / p[3], p[2] / p[3], p[3]]
     }
 }
 
@@ -1561,5 +1727,368 @@ mod tests {
             .apply_two(&dst, &dst, p(1, 1))
             .unwrap();
         assert_eq!(same.planes[0].data[3], 0);
+    }
+
+    /// One source pixel on one destination pixel, in binary32.
+    fn one(c: Composite, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+        let s = FloatImage::from_samples(1, 1, 4, s.to_vec()).unwrap();
+        let d = FloatImage::from_samples(1, 1, 4, d.to_vec()).unwrap();
+        let o = c.compose_float(&d, &s);
+        let p = o.pixel(0, 0);
+        [p[0], p[1], p[2], p[3]]
+    }
+
+    fn near(what: &str, got: [f32; 4], want: [f32; 4]) {
+        for c in 0..4 {
+            assert!(
+                (got[c] - want[c]).abs() < 1.5e-3,
+                "{what}: {got:?} is not {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quotients_and_their_zero_divisor_rules() {
+        use CompositeOp as O;
+        let grey = |c: f32, a: f32| [c, c, c, a];
+        // Sca / Dca + Sca(1 − Da) + Dca(1 − Sa), union alpha.
+        near(
+            "divide",
+            one(
+                Composite::new(O::DivideDst),
+                grey(0.2, 0.45),
+                grey(0.45, 0.7),
+            ),
+            grey(0.486, 0.835),
+        );
+        near(
+            "divide by an opaque colour",
+            one(
+                Composite::new(O::DivideDst),
+                grey(0.2, 1.0),
+                grey(0.45, 1.0),
+            ),
+            grey(0.2 / 0.45, 1.0),
+        );
+        // A zero destination: the source on white / black.
+        near(
+            "dividedst by zero",
+            one(
+                Composite::new(O::DivideDst),
+                grey(0.2, 0.45),
+                grey(0.0, 0.7),
+            ),
+            grey(0.64, 0.835),
+        );
+        near(
+            "dividesrc of zero",
+            one(
+                Composite::new(O::DivideSrc),
+                grey(0.2, 0.45),
+                grey(0.0, 0.7),
+            ),
+            grey(0.3, 0.835),
+        );
+        near(
+            "dividesrc by zero",
+            one(
+                Composite::new(O::DivideSrc),
+                grey(0.0, 0.45),
+                grey(0.2, 0.7),
+            ),
+            grey(1.0, 0.835),
+        );
+        near(
+            "dividesrc",
+            one(
+                Composite::new(O::DivideSrc),
+                grey(0.7, 1.0),
+                grey(0.45, 1.0),
+            ),
+            grey(0.45 / 0.7, 1.0),
+        );
+    }
+
+    #[test]
+    fn modulus_wraps_weighted_colour_and_alpha() {
+        use CompositeOp as O;
+        let grey = |c: f32, a: f32| [c, c, c, a];
+        near(
+            "add",
+            one(
+                Composite::new(O::ModulusAdd),
+                grey(0.7, 0.45),
+                grey(1.0, 0.7),
+            ),
+            grey(0.015, 0.15),
+        );
+        near(
+            "add, opaque",
+            one(
+                Composite::new(O::ModulusAdd),
+                grey(0.7, 1.0),
+                grey(0.45, 1.0),
+            ),
+            grey(0.15, 1.0),
+        );
+        // A whole colour wraps to 0, a whole alpha stays 1.
+        near(
+            "add to one",
+            one(
+                Composite::new(O::ModulusAdd),
+                grey(1.0, 1.0),
+                grey(0.0, 0.0),
+            ),
+            grey(0.0, 1.0),
+        );
+        near(
+            "subtract",
+            one(
+                Composite::new(O::ModulusSubtract),
+                grey(0.2, 0.45),
+                grey(1.0, 0.7),
+            ),
+            grey(0.39, 0.75),
+        );
+        near(
+            "subtract, opaque",
+            one(
+                Composite::new(O::ModulusSubtract),
+                grey(0.2, 1.0),
+                grey(0.45, 1.0),
+            ),
+            grey(0.75, 0.0),
+        );
+    }
+
+    #[test]
+    fn reflect_hard_mix_blend_and_bumpmap() {
+        use CompositeOp as O;
+        let grey = |c: f32, a: f32| [c, c, c, a];
+        near(
+            "reflect",
+            one(Composite::new(O::Reflect), grey(0.7, 0.45), grey(0.45, 0.7)),
+            grey(0.835 * 0.49 / 0.55, 0.2025 / 0.3),
+        );
+        near(
+            "reflect under a clear source",
+            one(Composite::new(O::Reflect), grey(0.7, 0.0), grey(1.0, 0.7)),
+            grey(0.7, 0.0),
+        );
+        // Hard mix: white where the colours sum past one.
+        for (s, d, want) in [
+            (0.7, 0.45, 1.0),
+            (0.2, 0.45, 0.0),
+            (1.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0),
+        ] {
+            near(
+                "hardmix",
+                one(Composite::new(O::HardMix), grey(s, 1.0), grey(d, 1.0)),
+                grey(want, 1.0),
+            );
+        }
+        // Blend: weighted premultiplied sum over the alpha held to 1.
+        near(
+            "blend 30",
+            one(
+                Composite::new(O::Blend).with_args([30.0]),
+                grey(0.2, 0.45),
+                grey(0.45, 0.7),
+            ),
+            grey(0.396, 0.625),
+        );
+        near(
+            "blend 40x80",
+            one(
+                Composite::new(O::Blend).with_args([40.0, 80.0]),
+                grey(0.2, 1.0),
+                grey(0.45, 1.0),
+            ),
+            grey(0.44, 1.0),
+        );
+        // Bumpmap scales colour and alpha by the source's intensity.
+        near(
+            "bumpmap",
+            one(
+                Composite::new(O::Bumpmap),
+                [0.5, 0.5, 0.5, 1.0],
+                [0.8, 0.4, 0.2, 0.6],
+            ),
+            [0.4, 0.2, 0.1, 0.3],
+        );
+        let d = [0.8, 0.4, 0.2, 0.6];
+        near(
+            "copyblack on rgb",
+            one(Composite::new(O::CopyBlack), [0.1, 0.9, 0.3, 1.0], d),
+            d,
+        );
+    }
+
+    #[test]
+    fn hue_chroma_luma_exchanges() {
+        use CompositeOp as O;
+        let s = [0.623, 0.742, 0.795, 1.0];
+        let d = [0.357, 0.258, 0.298, 1.0];
+        near(
+            "hue",
+            one(Composite::new(O::Hue), s, d),
+            [0.241, 0.309, 0.340, 1.0],
+        );
+        near(
+            "saturate",
+            one(Composite::new(O::Saturate), s, d),
+            [0.405, 0.233, 0.303, 1.0],
+        );
+        near(
+            "luminize",
+            one(Composite::new(O::Luminize), s, d),
+            [0.777, 0.678, 0.718, 1.0],
+        );
+        near(
+            "colorize",
+            one(Composite::new(O::Colorize), s, d),
+            [0.203, 0.322, 0.375, 1.0],
+        );
+        // Coverage does not blend the colour; the larger alpha stands.
+        let (ps, pd) = ([s[0], s[1], s[2], 0.2], [d[0], d[1], d[2], 0.7]);
+        near(
+            "luminize, partial",
+            one(Composite::new(O::Luminize), ps, pd),
+            [0.777, 0.678, 0.718, 0.7],
+        );
+        let clear = [s[0], s[1], s[2], 0.0];
+        near(
+            "hue, clear source",
+            one(Composite::new(O::Hue), clear, pd),
+            pd,
+        );
+        near(
+            "hue, clear destination",
+            one(Composite::new(O::Hue), ps, [d[0], d[1], d[2], 0.0]),
+            ps,
+        );
+        // Luma is kept by the three that take the destination's.
+        for op in [O::Hue, O::Saturate, O::Colorize] {
+            let o = one(
+                Composite::new(op),
+                [0.3, 0.5, 0.6, 1.0],
+                [0.5, 0.45, 0.4, 1.0],
+            );
+            assert!((luma601(o[0], o[1], o[2]) - luma601(0.5, 0.45, 0.4)).abs() < 1e-4);
+        }
+        // Modulate: luma moved by the source's intensity about mid-grey,
+        // chroma scaled.
+        near(
+            "modulate 150,50",
+            one(Composite::new(O::Modulate).with_args([150.0, 50.0]), s, d),
+            [0.986, 0.936, 0.956, 1.0],
+        );
+        let mid = [0.5, 0.5, 0.5, 1.0];
+        near(
+            "modulate by mid-grey",
+            one(Composite::new(O::Modulate), mid, d),
+            d,
+        );
+    }
+
+    /// A destination whose red and green are its coordinates over 64.
+    fn coordinates(w: u32, h: u32) -> FloatImage {
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                data.extend([x as f32 / 64.0, y as f32 / 64.0, 0.25, 1.0]);
+            }
+        }
+        FloatImage::from_samples(w, h, 4, data).unwrap()
+    }
+
+    fn flat_map(w: u32, h: u32, px: [f32; 4]) -> FloatImage {
+        FloatImage::from_samples(w, h, 4, px.repeat((w * h) as usize)).unwrap()
+    }
+
+    #[test]
+    fn displace_and_distort_read_the_destination_through_the_map() {
+        use CompositeOp as O;
+        let (w, h) = (40, 30);
+        let dst = coordinates(w, h);
+        let at = |o: &FloatImage, x: u32, y: u32| {
+            let p = o.pixel(x, y);
+            (p[0] * 64.0, p[1] * 64.0, p[3])
+        };
+        let close = |got: (f32, f32, f32), want: (f32, f32, f32)| {
+            assert!(
+                (got.0 - want.0).abs() < 1e-3
+                    && (got.1 - want.1).abs() < 1e-3
+                    && (got.2 - want.2).abs() < 1e-4,
+                "{got:?} is not {want:?}"
+            );
+        };
+        // Without arguments a full map value reaches half the extent.
+        let map = flat_map(w, h, [0.75, 0.5, 0.5, 1.0]);
+        let o = Composite::new(O::Displace).compose_float(&dst, &map);
+        close(at(&o, 20, 15), (29.75, 15.0, 1.0));
+        close(at(&o, 5, 7), (14.75, 7.0, 1.0));
+        // Pixels of displacement at a full map value; the map's alpha
+        // scales the result's; positions past the edge read the edge.
+        let map = flat_map(w, h, [0.0, 0.75, 0.5, 0.5]);
+        let o = Composite::new(O::Displace)
+            .with_args([10.0, 4.0])
+            .compose_float(&dst, &map);
+        close(at(&o, 20, 15), (10.0, 17.0, 0.5));
+        close(at(&o, 5, 7), (0.0, 9.0, 0.5));
+        // Distort: the same offset from the map's centre, for every pixel.
+        let map = flat_map(w, h, [0.75, 0.25, 0.5, 1.0]);
+        let o = Composite::new(O::Distort)
+            .with_args([10.0, 4.0])
+            .compose_float(&dst, &map);
+        close(at(&o, 20, 15), (24.5, 12.5, 1.0));
+        close(at(&o, 5, 7), (24.5, 12.5, 1.0));
+        let o = Composite::new(O::Distort).compose_float(&dst, &map);
+        close(at(&o, 3, 3), (29.25, 7.25, 1.0));
+    }
+
+    #[test]
+    fn blur_map_spreads_by_the_map_value() {
+        use CompositeOp as O;
+        let (w, h) = (41, 31);
+        let mut dst = flat_map(w, h, [0.0, 0.0, 0.0, 1.0]);
+        dst.pixel_mut(20, 15)[..3].copy_from_slice(&[1.0; 3]);
+        let spread = |map: [f32; 4], args: &[f32]| {
+            let o = Composite::new(O::Blur)
+                .with_args(args.to_vec())
+                .compose_float(&dst, &flat_map(w, h, map));
+            let (mut n, mut xx, mut yy, mut xy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = o.pixel(x, y)[0] as f64;
+                    let (dx, dy) = (x as f64 - 20.0, y as f64 - 15.0);
+                    n += v;
+                    xx += v * dx * dx;
+                    yy += v * dy * dy;
+                    xy += v * dx * dy;
+                }
+            }
+            (o, n, (xx / n).sqrt(), (yy / n).sqrt(), xy / n)
+        };
+        // No arguments: the destination as it is.
+        let (o, ..) = spread([1.0, 1.0, 0.0, 1.0], &[]);
+        assert_eq!(o.samples(), dst.samples());
+        // Deviations Sr·X by Sg·Y.
+        let (_, n, sx, sy, _) = spread([1.0, 0.5, 0.0, 1.0], &[3.0, 4.0]);
+        assert!((n - 1.0).abs() < 1e-3, "mass {n}");
+        assert!(
+            (sx - 2.92).abs() < 0.1 && (sy - 1.97).abs() < 0.1,
+            "{sx} {sy}"
+        );
+        // A zero map value still blurs by half a pixel.
+        let (o, n, ..) = spread([0.0, 0.0, 0.0, 1.0], &[5.0]);
+        assert!((n - 1.0).abs() < 1e-4);
+        assert!((o.pixel(20, 15)[0] - 0.6193).abs() < 1e-3);
+        assert!((o.pixel(21, 15)[0] - 0.0838).abs() < 1e-3);
+        assert_eq!(o.pixel(22, 15)[0], 0.0);
+        // The third argument turns the ellipse.
+        let (.., cov) = spread([0.5, 1.0, 0.0, 1.0], &[3.0, 3.0, 30.0]);
+        assert!((cov + 2.9).abs() < 0.3, "covariance {cov}");
     }
 }

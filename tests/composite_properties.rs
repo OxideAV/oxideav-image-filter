@@ -244,17 +244,38 @@ fn blend_functions_commute_or_are_dual_and_have_neutral_colours() {
         );
     }
     // Pairs that are each other with the operands exchanged.
-    for (a, b) in [
-        (Op::Overlay, Op::HardLight),
-        (Op::MinusSrc, Op::MinusDst),
-        (Op::DivideSrc, Op::DivideDst),
-    ] {
+    for (a, b) in [(Op::Overlay, Op::HardLight), (Op::MinusSrc, Op::MinusDst)] {
         assert_same(
             &format!("{a:?} / {b:?}"),
             &compose(a, &d, &s),
             &compose(b, &s, &d),
         );
     }
+    // The quotients are each other's exchange wherever nothing is
+    // divided by zero (the two zero-divisor rules are not dual: a zero
+    // destination under DivideDst shows the source, under DivideSrc it
+    // stays black).
+    let lift = |mut img: FloatImage| {
+        img.samples_mut().iter_mut().for_each(|v| *v = v.max(0.02));
+        img
+    };
+    let (ld, ls) = (lift(d.clone()), lift(s.clone()));
+    assert_same(
+        "DivideSrc / DivideDst",
+        &compose(Op::DivideSrc, &ld, &ls),
+        &compose(Op::DivideDst, &ls, &ld),
+    );
+    let black = flat([0.0, 0.0, 0.0, 1.0]);
+    assert_same(
+        "DivideDst over black",
+        &compose(Op::DivideDst, &black, &s),
+        &s,
+    );
+    assert_same(
+        "DivideSrc over black",
+        &compose(Op::DivideSrc, &black, &s),
+        &black,
+    );
     // With partial coverage the symmetric blends still commute (they
     // hold their colour the same way whichever is the source; Exclusion
     // does not: the validator weights only its source by coverage).

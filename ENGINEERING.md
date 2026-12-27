@@ -1328,19 +1328,33 @@ physically-meaningful luminance.
     `tests/depth_two_input.rs` holds `over` and eight blend functions
     to their closed forms to the 16-bit code, and every placement mode
     exactly; `tests/magick_composite.rs` compares all operators with
-    `magick` on partial-alpha pictures and holds 48 of the 70 to
-    PSNR ≥ 45 dB (most are identical) — the Porter–Duff set, the
-    separable blends including `difference`, `exclusion`,
-    `lineardodge`, `linearlight`, `pegtoplight`, `softburn`,
-    `softdodge`, `stamp`, `freeze` and `negate` (each folds partial
-    alpha in its own way, fitted on a grid of colour / coverage probes),
-    the channel copies, `intensity`, `changemask`, `dissolve`,
-    `mathematics` and the placement modes. The rest run and are
-    reported: `softlight` (the validator's own curve is anomalous: grey
-    on grey gives white), `divide*`, `modulus*`, `hardmix`, `reflect`,
-    the intensity-selected and hue / saturation / luminosity operators,
-    `bumpmap`, `threshold`, `blend` with arguments, `modulate` and the
-    three map operators.
+    `magick` on partial-alpha pictures and holds 65 of the 70 to
+    PSNR ≥ 45 dB (most are identical). Each family folds partial alpha
+    in its own way, fitted on a grid of colour / coverage probes and
+    stated beside the code: the quotients (`dividedst` / `dividesrc`,
+    with their two different zero-divisor rules), the wrapped sums
+    (`modulusadd` / `modulussubtract`), `reflect`, `hardmix`, `blend`
+    with arguments, `bumpmap`, and the hue / chroma / luma exchanges
+    (`hue`, `saturate`, `luminize`, `colorize`, `modulate`), which work
+    in the hexagonal hue–chroma–luma model and do not blend the colour
+    by coverage. The map operators are compared with arguments
+    (`displace` 10 and 10x4, `distort` 12x7, `blur` 3, 4x1.5 and
+    5x1+30: 57–89 dB). For the three operators with a jump (`hardmix`,
+    `modulusadd`, `modulussubtract`) up to 16 of the 3220 pixels that
+    sit exactly on it are left out: the side taken there is rounding
+    noise on both sides.
+  - Five operators are this crate's own, because the validator build's
+    result is degenerate, and are reported without being asserted:
+    `softlight` (grey on grey gives white there; the piecewise
+    soft-light curve is used here), `darkenintensity` /
+    `lightenintensity` (an empty and a fully transparent picture there;
+    the whole pixel of lower / higher intensity here), `rmse` (the blue
+    difference counts a third there; the root mean square of the three
+    here) and `threshold` (arguments ignored there; the documented
+    threshold / amount rule here).
+  - Arguments are numbers in their natural units; the percentage and
+    explicit-centre forms of the map operators' argument strings are
+    not parsed.
   - `tests/composite_properties.rs` holds the algebra on pseudo-random
     pictures with every kind of alpha: each Porter–Duff operator's
     coverage rule, the source / destination forms as each other with
@@ -1396,7 +1410,7 @@ the best result, not at the validator's pixels.
 | `-poly` | `poly` | exact |
 | `-combine`, `-separate` | `combine_channels`, `separate` | RGB(A) and grey + alpha; CMYK pictures go through the layout routes |
 | `-channel-fx` | `channel_fx` | exchange, copy, constant, bare channel lists; exact. Lacks the `|` and `;` forms that emit several pictures |
-| `-compose` (70 operators) + placement | `Composite` | 48 operators within 45 dB of the validator on partial-alpha pictures (most identical), 22 reported; offset, gravity, tile, outside-overlay, channel mask; see *Two-input compositing* |
+| `-compose` (70 operators) + placement | `Composite` | 65 operators within 45 dB of the validator on partial-alpha pictures (most identical), 5 defined here where the validator is degenerate; offset, gravity, tile, outside-overlay, channel mask; see *Two-input compositing* |
 
 ## Distortion and generators
 
