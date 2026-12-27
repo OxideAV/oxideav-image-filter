@@ -1485,6 +1485,16 @@ assert_eq!((wave.image.width(), wave.image.height()), (64, 48));
 reports the page offset; `with_viewport(w, h, x, y)` sets it outright;
 `with_scale(s)` renders the window `s` times finer; `Resize` and `Arc`
 size their own. `output_extent(w, h)` gives the result's size up front.
+The best-fit window is each method's own, as measured: the bounding box
+of the distorted outline for the affine and perspective forms; for
+`Polar` the square round the circle of the outer radius (about the page
+origin when at most that radius is given); for `DePolar` one row per
+unit of radius and the arc at half the radial depth per column; for the
+cylinder methods the unrolled / rolled extent rounded up, starting at
+the origin with the centre moved to its middle; the other methods
+(`Barrel`, `Shepards`, the bilinear and polynomial fits) keep the input
+window. A `Polar` / `DePolar` outer radius of `0` reaches the nearest
+edge, a negative one the farthest corner.
 
 **Outside the picture** (`VirtualPixel`, 15 rules): `Edge`, `Background`,
 `Black`, `White`, `Gray`, `Transparent`, `Tile`, `Mirror`,
@@ -1492,7 +1502,11 @@ size their own. `output_extent(w, h)` gives the result's size up front.
 `VerticalTileEdge`, `CheckerTile`, `Random` and `Dither` (the rim
 scattered outward by an ordered offset). Where a mapping has no source
 position at all — beyond a perspective horizon — the matte colour is
-written.
+written, and the pixels the horizon passes through are blended towards
+it by the share of each pixel on the near side, measured along the
+horizon's steeper axis (a mapping of the caller's states its line with
+`ReverseMap::horizon`). `Resize` has no outside: its border reads the
+picture's own edge under every rule.
 
 **Reading one position** (`PixelInterpolate`, 10 rules): `Nearest`,
 `Integer`, `Bilinear`, `Catrom` (bicubic), `Spline` (cubic B-spline),
@@ -1534,11 +1548,13 @@ to 48 times — or pushed to a perspective horizon — comes out flat grey
 differences). The argument
 conventions were recovered black-box from the `magick` binary with
 pictures that encode their own coordinates; `tests/magick_distort.rs`
-holds every method at ≥ 45 dB with point sampling (most ≥ 100 dB) and
-twelve area filters at ≥ 35 dB (46–98 dB measured on the affine cases).
-The explicit-centre form of the cylinder methods and the best-fit
-window of the methods beyond affine / perspective / arc follow this
-crate's own definitions above.
+holds every method at ≥ 45 dB with point sampling (all but `Arc` and
+`Shepards` ≥ 100 dB), `-distort` and `+distort` alike, sizes and page
+offsets included, and eleven area filters at ≥ 40 dB (46–98 dB on the
+affine cases, 41–93 dB on a perspective with its horizon in the
+picture). One definition is this crate's own: the cylinder methods
+honour an explicit centre, which the validator build reads and then
+ignores.
 
 Also from the `-fx` family of operations: `Fx` (an expression evaluator,
 46 forms matching `magick`), `SparseColor` (six methods, bit-exact),

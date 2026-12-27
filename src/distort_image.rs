@@ -145,6 +145,17 @@ pub trait ReverseMap: Sync {
     /// where the mapping is undefined (painted with the matte colour).
     fn source(&self, x: f64, y: f64) -> Option<(f64, f64)>;
 
+    /// For a mapping whose defined region ends at a straight line — a
+    /// perspective horizon — the line as `[a, b, c]`, with `a·x + b·y +
+    /// c` positive on the defined side. The renderer then blends the
+    /// pixels the line passes through towards the matte colour, by the
+    /// share of each pixel on the defined side measured along the
+    /// line's steeper axis, instead of cutting at pixel centres.
+    /// `None` (the default): no such line.
+    fn horizon(&self) -> Option<[f64; 3]> {
+        None
+    }
+
     /// `[[∂u/∂x, ∂u/∂y], [∂v/∂x, ∂v/∂y]]` of `(u, v) = source(x, y)`.
     fn jacobian(&self, x: f64, y: f64) -> [[f64; 2]; 2] {
         let h = 0.25;
@@ -538,6 +549,12 @@ impl DistortImage {
         let window = self.window(&map, img.width(), img.height());
         // A whole-pixel shift moves samples without resampling them.
         let exact = self.scale == 1.0 && map.is_whole_pixel_shift();
+        // A resize has no outside: its border pixels repeat the edge
+        // whatever the virtual-pixel rule (measured).
+        if matches!(map, Mapping::Resize { .. }) && self.virtual_pixel != VirtualPixel::Edge {
+            let edge = self.clone().with_virtual_pixel(VirtualPixel::Edge);
+            return edge.run(img, &map, window, exact);
+        }
         self.run(img, &map, window, exact)
     }
 
@@ -695,6 +712,11 @@ enum Mapping {
         a0: f64,
         a1: f64,
         de: bool,
+        /// The extent the angle and radius ranges are spread over when
+        /// the output is the polar picture (`de`).
+        out: (f64, f64),
+        /// The `+distort` window.
+        fit: Option<(u32, u32, i64, i64)>,
     },
     Barrel {
         coef: [f64; 4],
@@ -712,8 +734,13 @@ enum Mapping {
         f: f64,
         cx: f64,
         cy: f64,
-        /// The output is the plane (the source the cylinder strip).
         to_plane: bool,
+        /// Where the centre sits in the output, less `(cx, cy)`: the
+        /// `+distort` window starts at the origin and holds the whole
+        /// result, so the centre moves.
+        shift: (f64, f64),
+        /// The `+distort` window.
+        fit: Option<(u32, u32, i64, i64)>,
     },
     /// Axis scaling to a fixed output extent.
     Resize {
@@ -856,6 +883,8 @@ impl Mapping {
         if args.iter().any(|v| !v.is_finite()) {
             return Err(bad("arguments", "must be finite"));
         }
+        // Methods that lay their output out differently under `+distort`.
+        let fitting = spec.bestfit && spec.viewport.is_none();
         Ok(match method {
             M::AffineProjection => {
                 if args.len() != 6 {
@@ -1081,17 +1110,49 @@ impl Mapping {
                 }
             }
             M::Polar | M::DePolar => {
+                let de = method == M::DePolar;
+                let mut cx = args.get(2).copied().unwrap_or(w / 2.0);
+                let mut cy = args.get(3).copied().unwrap_or(h / 2.0);
+                // Measured: a radius of 0 reaches the nearest edge, a
+                // negative one the farthest corner.
                 let r_max = match args.first() {
                     Some(&r) if r > 0.0 => r,
-                    _ => (w / 2.0).min(h / 2.0),
+                    Some(&r) if r < 0.0 => cx.max(w - cx).hypot(cy.max(h - cy)),
+                    _ => cx.min(w - cx).min(cy).min(h - cy),
                 };
                 let r_min = args.get(1).copied().unwrap_or(0.0);
-                let cx = args.get(2).copied().unwrap_or(w / 2.0);
-                let cy = args.get(3).copied().unwrap_or(h / 2.0);
                 let a0 = args.get(4).copied().unwrap_or(-180.0);
                 let a1 = args.get(5).copied().unwrap_or(a0 + 360.0);
-                if (r_max - r_min).abs() < 1e-9 || (a1 - a0).abs() < 1e-9 {
+                let depth = (r_max - r_min).abs();
+                if !(depth >= 1e-9 && r_max.is_finite()) || (a1 - a0).abs() < 1e-9 {
                     return Err(bad("Polar", "empty radius or angle range"));
+                }
+                // The best-fit windows, as measured. Polar: the square
+                // round the circle of the outer radius — about the
+                // origin when at most the outer radius is given.
+                // DePolar: one output pixel per unit of radius, and the
+                // arc at half the radial depth per column.
+                let mut out = (w, h);
+                let mut fit = None;
+                if fitting && de {
+                    let ow = (depth * (a1 - a0).abs().to_radians() / 2.0)
+                        .ceil()
+                        .clamp(1.0, 1e6);
+                    let oh = depth.ceil().clamp(1.0, 1e6);
+                    out = (ow, oh);
+                    fit = Some((ow as u32, oh as u32, 0, 0));
+                } else if fitting && r_max < 1e6 {
+                    if args.len() < 2 {
+                        (cx, cy) = (0.0, 0.0);
+                    }
+                    let (x0, y0) = ((cx - r_max - 0.5).floor(), (cy - r_max - 0.5).floor());
+                    let (x1, y1) = ((cx + r_max + 0.5).ceil(), (cy + r_max + 0.5).ceil());
+                    fit = Some((
+                        ((x1 - x0) as u32).max(1),
+                        ((y1 - y0) as u32).max(1),
+                        x0 as i64,
+                        y0 as i64,
+                    ));
                 }
                 Mapping::Polar {
                     w,
@@ -1102,7 +1163,9 @@ impl Mapping {
                     cy,
                     a0,
                     a1,
-                    de: method == M::DePolar,
+                    de,
+                    out,
+                    fit,
                 }
             }
             M::Barrel | M::BarrelInverse => {
@@ -1147,11 +1210,38 @@ impl Mapping {
                 } else {
                     (w / 2.0) / (fov / 2.0).tan()
                 };
+                let cx = args.get(1).copied().unwrap_or(w / 2.0);
+                let cy = args.get(2).copied().unwrap_or(h / 2.0);
+                // The best-fit window starts at the origin and is the
+                // unrolled / rolled extent rounded up to whole pixels,
+                // the centre moved to keep the result in the middle
+                // (measured with the default centre).
+                let (mut shift, mut fit) = ((0.0, 0.0), None);
+                let (left, right) = (cx / f, (w - cx) / f);
+                let reach = left.abs().max(right.abs());
+                if fitting && (!to_plane || reach < std::f64::consts::FRAC_PI_2 - 1e-3) {
+                    let (l, r, top, bottom) = if to_plane {
+                        let c = reach.cos();
+                        (f * left.tan(), f * right.tan(), cy / c, (h - cy) / c)
+                    } else {
+                        (f * left.atan(), f * right.atan(), cy, h - cy)
+                    };
+                    let (fw, fh) = ((l + r).ceil(), (top + bottom).ceil());
+                    if fw >= 1.0 && fh >= 1.0 && fw < 1e6 && fh < 1e6 {
+                        shift = (
+                            l + (fw - (l + r)) / 2.0 - cx,
+                            top + (fh - (top + bottom)) / 2.0 - cy,
+                        );
+                        fit = Some((fw as u32, fh as u32, 0, 0));
+                    }
+                }
                 Mapping::Cylinder {
                     f,
-                    cx: args.get(1).copied().unwrap_or(w / 2.0),
-                    cy: args.get(2).copied().unwrap_or(h / 2.0),
+                    cx,
+                    cy,
                     to_plane,
+                    shift,
+                    fit,
                 }
             }
             M::Resize => {
@@ -1225,14 +1315,6 @@ impl Mapping {
                     ));
                 }
             }
-            Mapping::BilinearForward { cx, cy } => {
-                for (u, v) in corners {
-                    pts.push((
-                        cx[0] + cx[1] * u + cx[2] * v + cx[3] * u * v,
-                        cy[0] + cy[1] * u + cy[2] * v + cy[3] * u * v,
-                    ));
-                }
-            }
             Mapping::Arc {
                 angle0,
                 arc,
@@ -1253,28 +1335,7 @@ impl Mapping {
                     }
                 }
             }
-            Mapping::Cylinder {
-                f,
-                cx,
-                cy,
-                to_plane,
-            } => {
-                // The outline's extremes are at the corners and, for the
-                // rows, on the axis column.
-                for (u, v) in corners.into_iter().chain([(*cx, 0.0), (*cx, h)]) {
-                    let (du, dv) = (u - cx, v - cy);
-                    if *to_plane {
-                        let t = du / f;
-                        if t.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
-                            return None;
-                        }
-                        pts.push((cx + f * t.tan(), cy + dv / t.cos()));
-                    } else {
-                        let t = (du / f).atan();
-                        pts.push((cx + f * t, cy + dv * t.cos()));
-                    }
-                }
-            }
+            Mapping::Polar { fit, .. } | Mapping::Cylinder { fit, .. } => return *fit,
             _ => return None,
         }
         let (mut x0, mut y0, mut x1, mut y1) = (
@@ -1381,13 +1442,15 @@ impl ReverseMap for Mapping {
                 a0,
                 a1,
                 de,
+                out,
+                ..
             } => {
                 // Measured: angle a sits at (cx + r sin a, cy + r cos a),
                 // so the default start −180° is straight up.
                 if *de {
                     // Output is the polar picture: x → angle, y → radius.
-                    let ang = (a0 + (x / w) * (a1 - a0)).to_radians();
-                    let r = r_min + (y / h) * (r_max - r_min);
+                    let ang = (a0 + (x / out.0) * (a1 - a0)).to_radians();
+                    let r = r_min + (y / out.1) * (r_max - r_min);
                     Some((cx + r * ang.sin(), cy + r * ang.cos()))
                 } else {
                     let (dx, dy) = (x - cx, y - cy);
@@ -1442,8 +1505,10 @@ impl ReverseMap for Mapping {
                 cx,
                 cy,
                 to_plane,
+                shift,
+                ..
             } => {
-                let (dx, dy) = (x - cx, y - cy);
+                let (dx, dy) = (x - cx - shift.0, y - cy - shift.1);
                 if *to_plane {
                     Some((
                         cx + f * (dx / f).atan(),
@@ -1458,6 +1523,13 @@ impl ReverseMap for Mapping {
                 }
             }
             Mapping::Resize { sx, sy, .. } => Some((x * sx, y * sy)),
+        }
+    }
+
+    fn horizon(&self) -> Option<[f64; 3]> {
+        match self {
+            Mapping::Perspective(m) if m[6] != 0.0 || m[7] != 0.0 => Some([m[6], m[7], m[8]]),
+            _ => None,
         }
     }
 
@@ -1542,12 +1614,14 @@ impl ReverseMap for Mapping {
                 a0,
                 a1,
                 de,
+                out,
+                ..
             } => {
                 if *de {
-                    let ka = (a1 - a0).to_radians() / w;
-                    let kr = (r_max - r_min) / h;
-                    let (s, c) = (a0 + (x / w) * (a1 - a0)).to_radians().sin_cos();
-                    let r = r_min + (y / h) * (r_max - r_min);
+                    let ka = (a1 - a0).to_radians() / out.0;
+                    let kr = (r_max - r_min) / out.1;
+                    let (s, c) = (a0 + (x / out.0) * (a1 - a0)).to_radians().sin_cos();
+                    let r = r_min + (y / out.1) * (r_max - r_min);
                     [[r * c * ka, s * kr], [-r * s * ka, c * kr]]
                 } else {
                     let (dx, dy) = (x - cx, y - cy);
@@ -1593,8 +1667,10 @@ impl ReverseMap for Mapping {
                 cx,
                 cy,
                 to_plane,
+                shift,
+                ..
             } => {
-                let (dx, dy) = (x - cx, y - cy);
+                let (dx, dy) = (x - cx - shift.0, y - cy - shift.1);
                 if *to_plane {
                     let q = dx * dx + f * f;
                     [

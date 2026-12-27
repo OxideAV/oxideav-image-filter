@@ -982,3 +982,171 @@ fn ewa_filter_overrides_change_the_footprint() {
     assert!(radius.pixel(19, 16)[0].abs() < 1e-6);
     assert!(lanczos.pixel(19, 16)[0].abs() > 1e-4);
 }
+
+/// A mapping defined on one side of a line: the identity below it.
+struct Shore([f64; 3]);
+
+impl ReverseMap for Shore {
+    fn source(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let [a, b, c] = self.0;
+        (a * x + b * y + c > 0.0).then_some((x, y))
+    }
+
+    fn jacobian(&self, _x: f64, _y: f64) -> [[f64; 2]; 2] {
+        [[1.0, 0.0], [0.0, 1.0]]
+    }
+
+    fn horizon(&self) -> Option<[f64; 3]> {
+        Some(self.0)
+    }
+}
+
+/// The pixels a horizon passes through are blended towards the matte
+/// colour by the share of the pixel on the defined side, measured along
+/// the line's steeper axis; pixels beyond it are the matte colour.
+#[test]
+fn a_horizon_is_blended_over_the_pixels_it_crosses() {
+    let white = constant(12, 12, &[1.0, 1.0, 1.0, 1.0]);
+    let matte = [0.0, 0.0, 0.0, 1.0];
+    for engine in [
+        DistortImage::engine().with_interpolate(PixelInterpolate::Bilinear),
+        DistortImage::engine().with_ewa(ResampleFilter::Robidoux),
+    ] {
+        let engine = engine
+            .with_virtual_pixel(VirtualPixel::White)
+            .with_matte(matte);
+        // Defined below y = 5.25.
+        let out = engine
+            .distort_with(&white, &Shore([0.0, 1.0, -5.25]))
+            .unwrap();
+        for (y, want) in [(3u32, 0.0f32), (4, 0.0), (5, 0.75), (6, 1.0), (9, 1.0)] {
+            for x in 0..12 {
+                let p = out.image.pixel(x, y);
+                assert!((p[0] - want).abs() < 1e-5, "row {y}: {p:?}");
+                assert_eq!(p[3], 1.0);
+            }
+        }
+        // A slanted line: the share is measured along y, its steeper axis.
+        let line = [0.5, 1.0, -8.0];
+        let out = engine.distort_with(&white, &Shore(line)).unwrap();
+        for y in 0..12u32 {
+            for x in 0..12u32 {
+                let depth = line[0] * (x as f64 + 0.5) + (y as f64 + 0.5) + line[2];
+                let want = (0.5 + depth).clamp(0.0, 1.0) as f32;
+                let got = out.image.pixel(x, y)[0];
+                assert!((got - want).abs() < 1e-5, "({x}, {y}): {got} vs {want}");
+            }
+        }
+    }
+    // The same through the built-in perspective: the row the horizon
+    // crosses is neither the matte colour nor the picture.
+    let keystone = DistortImage::new(
+        M::PerspectiveProjection,
+        vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.19],
+    )
+    .with_interpolate(PixelInterpolate::Bilinear)
+    .with_virtual_pixel(VirtualPixel::White)
+    .with_matte(matte)
+    .distort(&white)
+    .unwrap();
+    let column: Vec<f32> = (0..12).map(|y| keystone.image.pixel(6, y)[0]).collect();
+    assert!(column.contains(&0.0) && column.contains(&1.0));
+    assert!(
+        column.iter().any(|&v| v > 0.0 && v < 1.0),
+        "no blended row: {column:?}"
+    );
+    assert!(column.windows(2).all(|p| p[0] >= p[1]) || column.windows(2).all(|p| p[0] <= p[1]));
+}
+
+/// A resize has no outside: whatever the edge rule, a flat picture
+/// stays flat to its border.
+#[test]
+fn a_resize_reads_its_own_edge_under_every_virtual_pixel_rule() {
+    let flat = constant(7, 5, &[0.25, 0.5, 0.75, 1.0]);
+    for vp in [
+        VirtualPixel::Black,
+        VirtualPixel::Transparent,
+        VirtualPixel::Tile,
+    ] {
+        for resample in [true, false] {
+            let d = DistortImage::new(M::Resize, vec![16.0, 11.0]).with_virtual_pixel(vp);
+            let d = if resample {
+                d.with_ewa(ResampleFilter::Robidoux)
+            } else {
+                d.with_interpolate(PixelInterpolate::Bilinear)
+            };
+            let out = d.distort(&flat).unwrap();
+            for p in out.image.samples().as_chunks::<4>().0 {
+                for (got, want) in p.iter().zip([0.25, 0.5, 0.75, 1.0]) {
+                    assert!((got - want).abs() < 1e-5, "{vp:?}: {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The best-fit windows of the polar and cylinder methods (sizes and
+/// page offsets as the validator reports them for a 70 × 46 picture).
+#[test]
+fn best_fit_windows_of_the_polar_and_cylinder_methods() {
+    let img = smooth(70, 46);
+    let fit = |m: M, args: &[f64]| {
+        let d = DistortImage::new(m, args.to_vec())
+            .with_bestfit(true)
+            .with_interpolate(PixelInterpolate::Bilinear);
+        let out = d.distort(&img).unwrap();
+        assert_eq!(
+            d.output_extent(70, 46).unwrap(),
+            (out.image.width(), out.image.height())
+        );
+        (
+            out.image.width(),
+            out.image.height(),
+            out.offset.0,
+            out.offset.1,
+        )
+    };
+    assert_eq!(fit(M::Polar, &[0.0]), (48, 48, -24, -24));
+    assert_eq!(fit(M::Polar, &[30.0]), (62, 62, -31, -31));
+    assert_eq!(fit(M::Polar, &[-1.0]), (86, 86, -43, -43));
+    assert_eq!(fit(M::Polar, &[0.0, 5.0]), (48, 48, 11, -1));
+    assert_eq!(fit(M::Polar, &[30.0, 5.0, 40.0, 20.0]), (62, 62, 9, -11));
+    assert_eq!(fit(M::DePolar, &[0.0]), (73, 23, 0, 0));
+    assert_eq!(fit(M::DePolar, &[-1.0]), (132, 42, 0, 0));
+    assert_eq!(
+        fit(M::DePolar, &[30.0, 5.0, 40.0, 20.0, -45.0, 90.0]),
+        (30, 25, 0, 0)
+    );
+    assert_eq!(fit(M::Cylinder2Plane, &[90.0]), (90, 66, 0, 0));
+    assert_eq!(fit(M::Plane2Cylinder, &[90.0]), (55, 46, 0, 0));
+    assert_eq!(fit(M::Plane2Cylinder, &[60.0]), (64, 46, 0, 0));
+    // Methods without a fitted window keep the input's.
+    for (m, args) in [
+        (M::Barrel, vec![0.1, -0.05, 0.02]),
+        (
+            M::Shepards,
+            vec![20.0, 20.0, 25.0, 18.0, 50.0, 30.0, 45.0, 33.0],
+        ),
+        (
+            M::BilinearForward,
+            vec![
+                0.0, 0.0, 6.0, 4.0, 70.0, 0.0, 62.0, 0.0, 70.0, 46.0, 70.0, 46.0, 0.0, 46.0, 0.0,
+                40.0,
+            ],
+        ),
+    ] {
+        assert_eq!(fit(m, &args), (70, 46, 0, 0));
+    }
+    // The fitted cylinder holds the whole picture: unrolled and rolled
+    // back it returns, and its middle column is the picture's.
+    let plane = DistortImage::new(M::Cylinder2Plane, vec![90.0])
+        .with_bestfit(true)
+        .with_interpolate(PixelInterpolate::Bilinear)
+        .distort(&img)
+        .unwrap();
+    for y in 0..46u32 {
+        let (a, b) = (plane.image.pixel(45, y + 10), img.pixel(35, y));
+        // (Half a pixel apart: the fitted width is even, the source's too.)
+        assert!((a[1] - b[1]).abs() < 0.02, "row {y}: {a:?} vs {b:?}");
+    }
+}

@@ -138,8 +138,8 @@ fn cases() -> Vec<Case> {
             false,
             45.0,
         ),
-        // A horizon crosses the picture: magick blends the pixels next to
-        // it towards the matte colour, which is not reproduced (35 dB).
+        // A horizon crosses the picture: the pixels it passes through
+        // are blended towards the matte colour.
         (
             "Perspective",
             "0,0 20,10  70,0 50,0  70,46 70,46  0,46 0,30",
@@ -149,7 +149,7 @@ fn cases() -> Vec<Case> {
                 30.0,
             ],
             false,
-            35.0,
+            45.0,
         ),
         (
             "PerspectiveProjection",
@@ -259,7 +259,7 @@ fn cases() -> Vec<Case> {
             M::Resize,
             vec![100.0, 60.0],
             false,
-            35.0,
+            45.0,
         ),
         ("Resize", "31x20!", M::Resize, vec![31.0, 20.0], false, 45.0),
         ("SRT", "25", M::ScaleRotateTranslate, vec![25.0], true, 45.0),
@@ -274,7 +274,132 @@ fn cases() -> Vec<Case> {
             true,
             45.0,
         ),
+        // The best-fit window of every other method.
+        (
+            "Barrel",
+            "0.1 -0.05 0.02",
+            M::Barrel,
+            vec![0.1, -0.05, 0.02],
+            true,
+            45.0,
+        ),
+        ("Polar", "0", M::Polar, vec![0.0], true, 45.0),
+        ("Polar", "30 5", M::Polar, vec![30.0, 5.0], true, 45.0),
+        ("DePolar", "0", M::DePolar, vec![0.0], true, 45.0),
+        (
+            "Shepards",
+            "20,20 25,18  50,30 45,33",
+            M::Shepards,
+            vec![20.0, 20.0, 25.0, 18.0, 50.0, 30.0, 45.0, 33.0],
+            true,
+            45.0,
+        ),
+        (
+            "Cylinder2Plane",
+            "90",
+            M::Cylinder2Plane,
+            vec![90.0],
+            true,
+            45.0,
+        ),
+        (
+            "Plane2Cylinder",
+            "90",
+            M::Plane2Cylinder,
+            vec![90.0],
+            true,
+            45.0,
+        ),
+        // (The cylinder methods' explicit centre is this crate's own:
+        // the validator build ignores it.)
+        (
+            "Plane2Cylinder",
+            "60",
+            M::Plane2Cylinder,
+            vec![60.0],
+            true,
+            45.0,
+        ),
+        ("Polar", "30", M::Polar, vec![30.0], true, 45.0),
+        ("Polar", "-1", M::Polar, vec![-1.0], true, 45.0),
+        ("Polar", "0 5", M::Polar, vec![0.0, 5.0], true, 45.0),
+        (
+            "Polar",
+            "0 0 40,20",
+            M::Polar,
+            vec![0.0, 0.0, 40.0, 20.0],
+            false,
+            45.0,
+        ),
+        (
+            "Polar",
+            "30 5 40,20 -45,90",
+            M::Polar,
+            vec![30.0, 5.0, 40.0, 20.0, -45.0, 90.0],
+            true,
+            45.0,
+        ),
+        ("DePolar", "-1", M::DePolar, vec![-1.0], true, 45.0),
+        ("DePolar", "30 5", M::DePolar, vec![30.0, 5.0], true, 45.0),
+        (
+            "DePolar",
+            "30 5 40,20 -45,90",
+            M::DePolar,
+            vec![30.0, 5.0, 40.0, 20.0, -45.0, 90.0],
+            true,
+            45.0,
+        ),
+        (
+            "BilinearForward",
+            "0,0 6,4  70,0 62,0  70,46 70,46  0,46 0,40",
+            M::BilinearForward,
+            vec![
+                0.0, 0.0, 6.0, 4.0, 70.0, 0.0, 62.0, 0.0, 70.0, 46.0, 70.0, 46.0, 0.0, 46.0, 0.0,
+                40.0,
+            ],
+            true,
+            45.0,
+        ),
+        (
+            "AffineProjection",
+            "0.9,0.2,-0.1,1.1,5,-3",
+            M::AffineProjection,
+            vec![0.9, 0.2, -0.1, 1.1, 5.0, -3.0],
+            true,
+            45.0,
+        ),
+        (
+            "PerspectiveProjection",
+            "1.1,0.1,-3,0.05,0.9,2,0.002,0.001",
+            M::PerspectiveProjection,
+            vec![1.1, 0.1, -3.0, 0.05, 0.9, 2.0, 0.002, 0.001],
+            true,
+            45.0,
+        ),
+        (
+            "Perspective",
+            "0,0 20,10  70,0 50,0  70,46 70,46  0,46 0,30",
+            M::Perspective,
+            vec![
+                0.0, 0.0, 20.0, 10.0, 70.0, 0.0, 50.0, 0.0, 70.0, 46.0, 70.0, 46.0, 0.0, 46.0, 0.0,
+                30.0,
+            ],
+            true,
+            45.0,
+        ),
+        ("Arc", "60", M::Arc, vec![60.0], true, 45.0),
     ]
+}
+
+/// The page offset `magick` reports for a distortion of `rose:`.
+fn page_offset(op: &str, name: &str, args: &str) -> (i64, i64) {
+    let out = std::process::Command::new("magick")
+        .args(["rose:", op, name, args, "-format", "%X %Y", "info:"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut it = text.split_whitespace().map(|v| v.parse::<i64>().unwrap());
+    (it.next().unwrap(), it.next().unwrap())
 }
 
 fn rose() -> FloatImage {
@@ -325,6 +450,14 @@ fn distort_methods_with_point_sampling_match_magick() {
                 let db = psnr(d.image.samples(), &want);
                 if db < db_min {
                     failures.push(format!("{op} {name} {args}: {db:.1} dB"));
+                }
+                // The window's place on the page.
+                let page = page_offset(op, name, args);
+                if d.offset != page {
+                    failures.push(format!(
+                        "{op} {name} {args}: offset {:?} vs magick {page:?}",
+                        d.offset
+                    ));
                 }
                 format!("{op} {name} {args}: {db:.1} dB")
             }
@@ -445,14 +578,14 @@ fn ewa_resampling_tracks_magick() {
             "0.4 20",
             DistortMethod::ScaleRotateTranslate,
             vec![0.4, 20.0],
-            35.0,
+            40.0,
         ),
         (
             "SRT",
             "1.8 -10",
             DistortMethod::ScaleRotateTranslate,
             vec![1.8, -10.0],
-            35.0,
+            40.0,
         ),
         (
             "Perspective",
@@ -462,7 +595,7 @@ fn ewa_resampling_tracks_magick() {
                 0.0, 0.0, 20.0, 10.0, 70.0, 0.0, 50.0, 0.0, 70.0, 46.0, 70.0, 46.0, 0.0, 46.0, 0.0,
                 30.0,
             ],
-            35.0,
+            40.0,
         ),
     ] {
         for filter in [

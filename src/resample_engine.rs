@@ -755,6 +755,13 @@ fn render_n<const N: usize, M: ReverseMap + ?Sized>(
     let undefined: [f32; N] = Source::cut(&undefined);
     let mut out = vec![0.0f32; view.width * view.height * N];
     let step = 1.0 / view.scale;
+    // A mapping whose defined region ends at a line: `(a, b, c)` scaled
+    // so that the line's value is the distance from it in output pixels
+    // along its steeper axis.
+    let horizon = map.horizon().and_then(|[a, b, c]| {
+        let n = a.abs().max(b.abs()) * step;
+        (n > 0.0 && n.is_finite()).then_some([a / n, b / n, c / n])
+    });
     crate::exec::par_rows(&mut out, view.width * N, |j, row| {
         let y = (j as f64 + 0.5) * step + view.y;
         // The footprint of the previous pixel: an affine map has one
@@ -762,6 +769,27 @@ fn render_n<const N: usize, M: ReverseMap + ?Sized>(
         let mut last: Option<([[f64; 2]; 2], Option<Footprint>)> = None;
         for (i, px) in row.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             let x = (i as f64 + 0.5) * step + view.x;
+            // The share of this pixel on the defined side of the line,
+            // and where the mapping is read: the pixel's centre, or just
+            // inside the line when the centre lies beyond it.
+            let (cover, (x, y)) = match horizon {
+                None => (1.0f32, (x, y)),
+                Some([a, b, c]) => {
+                    let depth = a * x + b * y + c;
+                    let cover = (0.5 + depth).clamp(0.0, 1.0) as f32;
+                    if cover <= 0.0 {
+                        *px = undefined;
+                        continue;
+                    }
+                    let inside = 1e-3;
+                    if depth >= inside {
+                        (cover, (x, y))
+                    } else {
+                        let push = (inside - depth) / (a * a + b * b);
+                        (cover, (x + a * push, y + b * push))
+                    }
+                }
+            };
             *px = match map.source(x, y) {
                 None => undefined,
                 Some((u, v)) => match gather {
@@ -785,6 +813,11 @@ fn render_n<const N: usize, M: ReverseMap + ?Sized>(
                     }
                 },
             };
+            if cover < 1.0 {
+                for (o, m) in px.iter_mut().zip(undefined) {
+                    *o = *o * cover + m * (1.0 - cover);
+                }
+            }
         }
     });
     out
