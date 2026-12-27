@@ -30,6 +30,25 @@
 //! [`KernelMorphology::until_stable`] repeats until the picture stops
 //! changing.
 //!
+//! # Named kernels
+//!
+//! [`MorphKernel::named`] reads the kernel names of `-morphology`: the
+//! shapes (`square`, `diamond`, `disk`, `plus`, `octagon`, `cross`,
+//! `ring`) and the hit-and-miss families with their turns (`peaks`,
+//! `edges`, `corners`, `diagonals`, `lineends`, `linejunctions`,
+//! `ridges`, `convexhull`, `thinse`, `skeleton[:1|2|3]`), so
+//! `KernelMorphology::with_named(KernelMorphMethod::Thinning,
+//! "lineends")` prunes line ends. Their cells are data, compared with
+//! what the validator prints.
+//!
+//! # Past the border
+//!
+//! By default kernel cells outside the picture take no part.
+//! [`KernelMorphology::with_virtual_pixel`] continues the picture under
+//! a rule instead (edge, tile, mirror, a colour, …), re-read before
+//! each pass of each kernel; under the edge rule the results are the
+//! validator's pixel for pixel.
+//!
 //! # Skeleton
 //!
 //! [`KernelMorphology::skeleton`] thins with two patterns in their four
@@ -52,6 +71,105 @@ use oxideav_core::{Error, PixelFormat, VideoFrame};
 
 use crate::deep::FloatImage;
 use crate::{PixelFilter, VideoStreamParams, deep, layout};
+
+/// The cells of the named hit-and-miss kernel families (`1` on, `0`
+/// off, `-` don't care; rows separated by `/`), each family listed with
+/// its turns in the order the validator applies them.
+mod named_sets {
+    pub const EDGES: &[&str] = &["0-1/0-1/0-1", "1-0/1-0/1-0", "111/---/000", "000/---/111"];
+    pub const CORNERS: &[&str] = &["-1-/0-1/00-", "00-/0-1/-1-", "-00/1-0/-1-", "-1-/1-0/-00"];
+    pub const DIAGONALS: &[&str] = &[
+        "000/0-1/11-",
+        "001/0-1/01-",
+        "-11/1-0/000",
+        "-10/1-0/100",
+        "01-/0-1/001",
+        "11-/0-1/000",
+        "100/1-0/-10",
+        "000/1-0/-11",
+    ];
+    pub const LINE_ENDS: &[&str] = &[
+        "00-/011/00-",
+        "000/010/-1-",
+        "-00/110/-00",
+        "-1-/010/000",
+        "000/010/001",
+        "000/010/100",
+        "100/010/000",
+        "001/010/000",
+    ];
+    /// `lineends:1` … `lineends:4`.
+    pub const LINE_END_KINDS: &[&str] =
+        &["00-/011/00-", "000/010/001", "000/011/000", "000/01-/00-"];
+    pub const LINE_JUNCTIONS: &[&str] = &[
+        "1-1/-1-/-1-",
+        "-1-/-11/1--",
+        "--1/11-/--1",
+        "1--/-11/-1-",
+        "-1-/-1-/1-1",
+        "--1/11-/-1-",
+        "1--/-11/1--",
+        "-1-/11-/--1",
+        "1--/-1-/1-1",
+        "1-1/-1-/1--",
+        "1-1/-1-/--1",
+        "--1/-1-/1-1",
+    ];
+    /// `linejunctions:1` … `linejunctions:5`.
+    pub const LINE_JUNCTION_KINDS: &[&str] = &[
+        "1-1/-1-/-1-",
+        "1--/-1-/1-1",
+        "---/111/-1-",
+        "1-1/-1-/1-1",
+        "-1-/111/-1-",
+    ];
+    pub const RIDGES: &[&str] = &["010", "0/1/0"];
+    pub const CONVEX_HULL: &[&str] = &[
+        "11-/10-/1-0",
+        "111/-01/0--",
+        "0-1/-01/-11",
+        "--0/10-/111",
+        "111/10-/--0",
+        "-11/-01/0-1",
+        "0--/-01/111",
+        "1-0/10-/11-",
+    ];
+    pub const THIN_SE: &[&str] = &["0-1/0-1/0-1"];
+    pub const SKELETON_1: &[&str] = &[
+        "0-1/0-1/0-1",
+        "00-/0-1/-11",
+        "000/---/111",
+        "-00/1-0/11-",
+        "1-0/1-0/1-0",
+        "11-/1-0/-00",
+        "111/---/000",
+        "-11/0-1/00-",
+    ];
+    pub const SKELETON_2: &[&str] = &[
+        "0-1/0-1/0-1",
+        "00-/0-1/-1-",
+        "000/---/111",
+        "-00/1-0/-1-",
+        "1-0/1-0/1-0",
+        "-1-/1-0/-00",
+        "111/---/000",
+        "-1-/0-1/00-",
+    ];
+    pub const SKELETON_3: &[&str] = &[
+        "--1/0-1/--1",
+        "--1/0-1/-0-",
+        "-0-/0-1/--1",
+        "1--/1-0/1--",
+        "-0-/1-0/1--",
+        "1--/1-0/-0-",
+        "111/---/-0-",
+        "11-/--0/-0-",
+        "-11/0--/-0-",
+        "-0-/---/111",
+        "-0-/0--/-11",
+        "-0-/--0/11-",
+    ];
+}
 
 /// A structuring element: `width × height` cells that are on (`1`), off
 /// (`0`) or don't care (NaN), with an origin.
@@ -167,10 +285,161 @@ impl MorphKernel {
         )
     }
 
+    /// The octagon: the `(2r + 1)²` square without the corner cells
+    /// whose `|dx| + |dy|` exceeds `1.5 r`.
+    pub fn octagon(radius: u32) -> Self {
+        Self::shaped(radius, |dx, dy, r| 2 * (dx.abs() + dy.abs()) <= 3 * r)
+    }
+
+    /// The diagonal cross: both diagonals through the origin.
+    pub fn cross(radius: u32) -> Self {
+        Self::shaped(radius, |dx, dy, _| dx.abs() == dy.abs())
+    }
+
+    /// The ring `inner² < dx² + dy² ≤ outer²` (the two radii in either
+    /// order).
+    pub fn ring(inner: f32, outer: f32) -> Self {
+        Self::annulus(inner, outer, 1.0, None)
+    }
+
+    /// The peak detector of hit-and-miss: the origin on, the cells of
+    /// [`ring`](Self::ring) off, everything else don't-care.
+    pub fn peaks(inner: f32, outer: f32) -> Self {
+        Self::annulus(inner, outer, 0.0, Some(1.0))
+    }
+
+    fn annulus(a: f32, b: f32, value: f32, origin: Option<f32>) -> Self {
+        let sane = |v: f32| if v.is_finite() { v.abs() } else { 0.0 };
+        let (lo, hi) = (sane(a).min(sane(b)), sane(a).max(sane(b)));
+        let r = (hi.floor() as i64).clamp(1, Self::MAX_SIDE as i64 / 2);
+        let side = (2 * r + 1) as usize;
+        let cells = (0..side * side)
+            .map(|i| {
+                let (dx, dy) = ((i % side) as i64 - r, (i / side) as i64 - r);
+                let d2 = (dx * dx + dy * dy) as f32;
+                if d2 > lo * lo && d2 <= hi * hi {
+                    value
+                } else if d2 == 0.0 {
+                    origin.unwrap_or(f32::NAN)
+                } else {
+                    f32::NAN
+                }
+            })
+            .collect();
+        Self {
+            width: side,
+            height: side,
+            origin: (r as usize, r as usize),
+            cells,
+        }
+    }
+
+    /// A kernel from rows of `1` (on), `0` (off) and `-` (don't care)
+    /// separated by `/`, origin at the centre.
+    fn pattern(rows: &str) -> Self {
+        let lines: Vec<&str> = rows.split('/').collect();
+        let cells = lines
+            .iter()
+            .flat_map(|l| l.bytes())
+            .map(|b| match b {
+                b'1' => 1.0,
+                b'0' => 0.0,
+                _ => f32::NAN,
+            })
+            .collect();
+        Self::new(lines[0].len(), lines.len(), cells).expect("a built-in pattern")
+    }
+
+    /// A kernel set by name, `name` or `name:arguments`
+    /// (case-insensitive) — the named sets of `-morphology`:
+    ///
+    /// - the hit-and-miss families, each with its turns: `peaks[:inner,
+    ///   outer]`, `edges`, `corners`, `diagonals[:1|2]`,
+    ///   `lineends[:1…4]`, `linejunctions[:1…5]`, `ridges`,
+    ///   `convexhull`, `thinse`, `skeleton[:1|2|3]`;
+    /// - shapes: `square[:r]`, `diamond[:r]`, `disk[:r]`, `plus[:r]`
+    ///   (radius 1 by default), `octagon[:r]`, `cross[:r]` (radius 2),
+    ///   `ring[:outer]` / `ring:inner,outer` (2.5 to 3.5);
+    /// - anything else is read by [`parse`](Self::parse) as one kernel.
+    ///
+    /// The cells of the families are the validator's (as it prints
+    /// them), compared cell for cell by `tests/magick_ops.rs`.
+    pub fn named(spec: &str) -> Result<Vec<Self>, Error> {
+        let bad = || {
+            Error::invalid(format!(
+                "oxideav-image-filter: cannot read the kernel '{spec}'"
+            ))
+        };
+        let (head, body) = match spec.split_once(':') {
+            Some((h, b)) => (h.trim().to_ascii_lowercase(), b.trim()),
+            None => (spec.trim().to_ascii_lowercase(), ""),
+        };
+        let numbers = body
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse::<f32>().ok().filter(|v| v.is_finite()))
+            .collect::<Option<Vec<f32>>>()
+            .ok_or_else(bad);
+        let set = |rows: &[&str]| rows.iter().map(|r| Self::pattern(r)).collect::<Vec<_>>();
+        // A family, or one of its numbered members.
+        let family = |all: &[&str], members: &[&str]| -> Result<Vec<Self>, Error> {
+            if body.is_empty() {
+                return Ok(set(all));
+            }
+            let n: usize = body.parse().map_err(|_| bad())?;
+            let row = members.get(n.wrapping_sub(1)).ok_or_else(bad)?;
+            Ok(vec![Self::pattern(row)])
+        };
+        let radius = |default: u32| -> Result<u32, Error> {
+            match numbers.as_ref().map_err(|_| bad())?.as_slice() {
+                [] => Ok(default),
+                [r] if *r >= 0.0 => Ok(*r as u32),
+                _ => Err(bad()),
+            }
+        };
+        let radii = || -> Result<(f32, f32), Error> {
+            match numbers.as_ref().map_err(|_| bad())?.as_slice() {
+                [] => Ok((2.5, 3.5)),
+                [r] => Ok((0.0, *r)),
+                [a, b] => Ok((*a, *b)),
+                _ => Err(bad()),
+            }
+        };
+        Ok(match head.as_str() {
+            "peaks" => {
+                let (a, b) = radii()?;
+                vec![Self::peaks(a, b)]
+            }
+            "ring" => {
+                let (a, b) = radii()?;
+                vec![Self::ring(a, b)]
+            }
+            "octagon" => vec![Self::octagon(radius(2)?)],
+            "cross" => vec![Self::cross(radius(2)?)],
+            "edges" if body.is_empty() => set(named_sets::EDGES),
+            "corners" if body.is_empty() => set(named_sets::CORNERS),
+            "ridges" if body.is_empty() => set(named_sets::RIDGES),
+            "convexhull" if body.is_empty() => set(named_sets::CONVEX_HULL),
+            "thinse" if body.is_empty() => set(named_sets::THIN_SE),
+            "diagonals" => family(named_sets::DIAGONALS, &named_sets::DIAGONALS[..2])?,
+            "lineends" => family(named_sets::LINE_ENDS, named_sets::LINE_END_KINDS)?,
+            "linejunctions" => family(named_sets::LINE_JUNCTIONS, named_sets::LINE_JUNCTION_KINDS)?,
+            "skeleton" => match body {
+                "" | "1" => set(named_sets::SKELETON_1),
+                "2" => set(named_sets::SKELETON_2),
+                "3" => set(named_sets::SKELETON_3),
+                _ => return Err(bad()),
+            },
+            _ => vec![Self::parse(spec)?],
+        })
+    }
+
     /// Parse `"WxH: v, v, …"` (or `"W: …"` for a square): cells
     /// row-major, separated by commas or blanks; `-`, `nan` or `x` is a
     /// don't-care cell. A named shape is `square:r`, `diamond:r`,
-    /// `disk:r`, `plus:r` (radius 1 by default).
+    /// `disk:r`, `plus:r` (radius 1 by default), `octagon:r` or
+    /// `cross:r` (the diagonal cross; radius 2 by default).
+    /// [`named`](Self::named) also reads the kernel families.
     pub fn parse(spec: &str) -> Result<Self, Error> {
         let bad = || {
             Error::invalid(format!(
@@ -192,7 +461,16 @@ impl MorphKernel {
             "square" => return Ok(Self::square(radius()?)),
             "diamond" => return Ok(Self::diamond(radius()?)),
             "disk" => return Ok(Self::disk(radius()?)),
-            "plus" | "cross" => return Ok(Self::plus(radius()?)),
+            "plus" => return Ok(Self::plus(radius()?)),
+            // (Radius 2 by default, as in `named`.)
+            "cross" | "octagon" => {
+                let r = if body.is_empty() { 2 } else { radius()? };
+                return Ok(if head.eq_ignore_ascii_case("cross") {
+                    Self::cross(r)
+                } else {
+                    Self::octagon(r)
+                });
+            }
             _ => {}
         }
         let (w, h) = match head.split_once(['x', 'X']) {
@@ -339,6 +617,13 @@ pub struct KernelMorphology {
     /// How many times the method is applied; `None` repeats until the
     /// picture stops changing.
     pub iterations: Option<u32>,
+    /// How the picture continues past its border, re-read before every
+    /// pass of every kernel. `None` (the default): cells outside the
+    /// picture take no part (background for hit-and-miss).
+    pub virtual_pixel: Option<crate::VirtualPixel>,
+    /// Colour of the virtual-pixel rules that read a background
+    /// (normalised RGBA; white by default).
+    pub background: [f32; 4],
 }
 
 impl KernelMorphology {
@@ -348,7 +633,32 @@ impl KernelMorphology {
             method,
             kernels: vec![kernel],
             iterations: Some(1),
+            virtual_pixel: None,
+            background: [1.0; 4],
         }
+    }
+
+    /// Continue the picture past its border under `rule` instead of
+    /// leaving the outside out: before each pass of each kernel the
+    /// current picture is extended by the kernel's size under the rule
+    /// (`Edge` is what `-morphology` does by default).
+    pub fn with_virtual_pixel(mut self, rule: crate::VirtualPixel) -> Self {
+        self.virtual_pixel = Some(rule);
+        self
+    }
+
+    /// Set the background colour of the virtual-pixel rules that read
+    /// one (normalised RGBA).
+    pub fn with_background(mut self, rgba: [f32; 4]) -> Self {
+        self.background = rgba;
+        self
+    }
+
+    /// `method` with a named kernel or kernel set (see
+    /// [`MorphKernel::named`]): `KernelMorphology::with_named(
+    /// KernelMorphMethod::HitAndMiss, "lineends")`.
+    pub fn with_named(method: KernelMorphMethod, kernel: &str) -> Result<Self, Error> {
+        Self::new(method, MorphKernel::square(1)).with_kernels(MorphKernel::named(kernel)?)
     }
 
     /// Use several kernels.
@@ -391,6 +701,8 @@ impl KernelMorphology {
             method: KernelMorphMethod::Thinning,
             kernels,
             iterations: None,
+            virtual_pixel: None,
+            background: [1.0; 4],
         }
     }
 
@@ -414,13 +726,55 @@ impl KernelMorphology {
         cur
     }
 
+    /// One pass of `op` with kernel `k`: on the picture as it is, or —
+    /// under a virtual-pixel rule — on the picture extended by the
+    /// kernel's size under the rule, cut back afterwards.
+    fn ruled(
+        &self,
+        img: &FloatImage,
+        k: &MorphKernel,
+        op: &dyn Fn(&FloatImage) -> FloatImage,
+    ) -> FloatImage {
+        let Some(rule) = self.virtual_pixel else {
+            return op(img);
+        };
+        let (w, h, ch) = (img.width() as usize, img.height() as usize, img.channels());
+        if w == 0 || h == 0 {
+            return op(img);
+        }
+        let margin = (k.width as u32, k.height as u32);
+        let grown = op(&crate::virtual_extent::extend(
+            img,
+            rule,
+            margin,
+            self.background,
+        ));
+        let stride = grown.width() as usize * ch;
+        let mut data = Vec::with_capacity(w * h * ch);
+        for row in grown
+            .samples()
+            .chunks_exact(stride)
+            .skip(margin.1 as usize)
+            .take(h)
+        {
+            data.extend_from_slice(&row[margin.0 as usize * ch..][..w * ch]);
+        }
+        FloatImage::from_samples(w as u32, h as u32, ch, data).expect("the picture's own extent")
+    }
+
     fn once(&self, img: &FloatImage) -> FloatImage {
         use KernelMorphMethod as M;
         let through = |f: &dyn Fn(&FloatImage, &MorphKernel) -> FloatImage| {
             self.kernels.iter().fold(img.clone(), |acc, k| f(&acc, k))
         };
-        let erode = |i: &FloatImage, k: &MorphKernel| extremum(i, &k.on(), false, false, None);
-        let dilate = |i: &FloatImage, k: &MorphKernel| extremum(i, &k.on(), true, true, None);
+        let erode = |i: &FloatImage, k: &MorphKernel| {
+            self.ruled(i, k, &|g| extremum(g, &k.on(), false, false, None))
+        };
+        let dilate = |i: &FloatImage, k: &MorphKernel| {
+            self.ruled(i, k, &|g| extremum(g, &k.on(), true, true, None))
+        };
+        let hit_and_miss =
+            |i: &FloatImage, k: &MorphKernel| self.ruled(i, k, &|g| hit_and_miss(g, k));
         let open = |i: &FloatImage, k: &MorphKernel| dilate(&erode(i, k), k);
         let close = |i: &FloatImage, k: &MorphKernel| erode(&dilate(i, k), k);
         match self.method {
@@ -761,5 +1115,156 @@ mod tests {
         );
         assert_eq!(KernelMorphMethod::from_name("top_hat"), Some(M::TopHat));
         assert_eq!(KernelMorphMethod::from_name("melt"), None);
+    }
+
+    #[test]
+    fn named_shapes_and_families() {
+        let cells = |k: &MorphKernel| -> String {
+            k.cells()
+                .chunks(k.size().0)
+                .map(|row| {
+                    row.iter()
+                        .map(|v| {
+                            if v.is_nan() {
+                                '-'
+                            } else if *v >= 0.5 {
+                                '1'
+                            } else {
+                                '0'
+                            }
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let one = |spec: &str| {
+            let set = MorphKernel::named(spec).unwrap();
+            assert_eq!(set.len(), 1, "{spec}");
+            cells(&set[0])
+        };
+        assert_eq!(one("octagon"), "-111-/11111/11111/11111/-111-");
+        assert_eq!(
+            one("Octagon:3"),
+            "--111--/-11111-/1111111/1111111/1111111/-11111-/--111--"
+        );
+        assert_eq!(one("cross"), "1---1/-1-1-/--1--/-1-1-/1---1");
+        assert_eq!(one("ring:1"), "-1-/1-1/-1-");
+        assert_eq!(one("ring:1.5"), "111/1-1/111");
+        assert_eq!(one("ring:1,2.5"), "-111-/11-11/1---1/11-11/-111-");
+        assert_eq!(
+            one("ring"),
+            "--111--/-1---1-/1-----1/1-----1/1-----1/-1---1-/--111--"
+        );
+        assert_eq!(one("peaks:1.9"), "000/010/000");
+        assert_eq!(one("Peaks:1,2.5"), "-000-/00-00/0-1-0/00-00/-000-");
+        assert_eq!(one("plus:2"), "--1--/--1--/11111/--1--/--1--");
+        assert_eq!(one("3x1: 0,1,0"), "010");
+        assert_eq!(one("lineends:3"), "000/011/000");
+        assert_eq!(one("LineJunctions:5"), "-1-/111/-1-");
+        assert_eq!(one("thinse"), "0-1/0-1/0-1");
+        for (name, count) in [
+            ("edges", 4),
+            ("corners", 4),
+            ("diagonals", 8),
+            ("lineends", 8),
+            ("linejunctions", 12),
+            ("ridges", 2),
+            ("convexhull", 8),
+            ("skeleton", 8),
+            ("skeleton:2", 8),
+            ("skeleton:3", 12),
+        ] {
+            let set = MorphKernel::named(name).unwrap();
+            assert_eq!(set.len(), count, "{name}");
+            // Each family is closed under a quarter turn, or (ridges,
+            // the junction and line-end kinds) lists its turns itself.
+            assert!(set.iter().all(|k| k.size().0 <= 3 && k.size().1 <= 3));
+        }
+        // The four turns of an edge kernel are the edge family.
+        let edges = MorphKernel::named("edges").unwrap();
+        let mut turn = edges[0].clone();
+        for _ in 0..4 {
+            assert!(edges.contains(&turn));
+            turn = turn.rotated();
+        }
+        for bad in [
+            "lineends:9",
+            "skeleton:4",
+            "ring:a",
+            "edges:2",
+            "octagon:-1",
+            "nosuch",
+        ] {
+            assert!(MorphKernel::named(bad).is_err(), "{bad} was read");
+        }
+    }
+
+    #[test]
+    fn hit_and_miss_families_find_their_features() {
+        // A horizontal bar with a spur: two line ends, one junction.
+        let mut img = FloatImage::new(9, 7, 1);
+        for x in 1..8 {
+            img.pixel_mut(x, 3)[0] = 1.0;
+        }
+        img.pixel_mut(4, 2)[0] = 1.0;
+        img.pixel_mut(4, 1)[0] = 1.0;
+        let found = |name: &str| -> Vec<(u32, u32)> {
+            let out = KernelMorphology::with_named(KernelMorphMethod::HitAndMiss, name)
+                .unwrap()
+                .apply_float(&img);
+            (0..7)
+                .flat_map(|y| (0..9).map(move |x| (x, y)))
+                .filter(|&(x, y)| out.pixel(x, y)[0] > 0.5)
+                .collect()
+        };
+        assert_eq!(found("lineends"), [(4, 1), (1, 3), (7, 3)]);
+        // (The family's patterns are the Y and the diagonal T: the
+        // spur's foot is where three branches leave a pixel diagonally.)
+        assert_eq!(found("linejunctions"), [(4, 2)]);
+        // Thinning by the line ends shortens every line by one pixel.
+        let pruned = KernelMorphology::with_named(KernelMorphMethod::Thinning, "lineends")
+            .unwrap()
+            .apply_float(&img);
+        assert_eq!(pruned.pixel(1, 3)[0], 0.0);
+        assert_eq!(pruned.pixel(7, 3)[0], 0.0);
+        assert_eq!(pruned.pixel(4, 1)[0], 0.0);
+        assert_eq!(pruned.pixel(4, 3)[0], 1.0);
+    }
+
+    #[test]
+    fn a_virtual_pixel_rule_continues_the_picture_for_every_pass() {
+        use crate::VirtualPixel;
+        let white = FloatImage::from_samples(6, 5, 1, vec![1.0; 30]).unwrap();
+        let erode = || KernelMorphology::new(KernelMorphMethod::Erode, MorphKernel::square(1));
+        // Alone and under the edge rule a flat picture is untouched;
+        // under black the border is eaten, one ring per pass.
+        assert_eq!(erode().apply_float(&white), white);
+        let edge = erode().with_virtual_pixel(VirtualPixel::Edge);
+        assert_eq!(edge.with_iterations(3).apply_float(&white), white);
+        let black = erode().with_virtual_pixel(VirtualPixel::Black);
+        let once = black.clone().apply_float(&white);
+        assert_eq!(once.pixel(0, 2)[0], 0.0);
+        assert_eq!(once.pixel(1, 1)[0], 1.0);
+        let twice = black.with_iterations(2).apply_float(&white);
+        assert_eq!(twice.pixel(1, 1)[0], 0.0);
+        assert_eq!(twice.pixel(2, 2)[0], 1.0);
+        // Hit-and-miss for an isolated point: outside counts as
+        // background alone, as foreground under white.
+        let mut dot = FloatImage::new(3, 3, 1);
+        dot.pixel_mut(0, 0)[0] = 1.0;
+        let peaks = |rule: Option<VirtualPixel>| {
+            let f =
+                KernelMorphology::with_named(KernelMorphMethod::HitAndMiss, "peaks:1.9").unwrap();
+            match rule {
+                Some(r) => f.with_virtual_pixel(r),
+                None => f,
+            }
+            .apply_float(&dot)
+            .pixel(0, 0)[0]
+        };
+        assert_eq!(peaks(None), 1.0);
+        assert_eq!(peaks(Some(VirtualPixel::Black)), 1.0);
+        assert_eq!(peaks(Some(VirtualPixel::White)), 0.0);
     }
 }

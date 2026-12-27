@@ -241,7 +241,7 @@ fn morphology(p: &Params) -> Result<Box<dyn ImageFilter>> {
     };
     let mut kernels = Vec::new();
     if let Some(k) = p.str("kernel")? {
-        kernels.push(MorphKernel::parse(k)?);
+        kernels.extend(MorphKernel::named(k)?);
     }
     if let Some(list) = p.get("kernels") {
         for k in list
@@ -251,13 +251,20 @@ fn morphology(p: &Params) -> Result<Box<dyn ImageFilter>> {
             let k = k
                 .as_str()
                 .ok_or_else(|| p.bad("kernels", "a list of kernel strings"))?;
-            kernels.push(MorphKernel::parse(k)?);
+            kernels.extend(MorphKernel::named(k)?);
         }
     }
     if kernels.is_empty() {
         kernels.push(MorphKernel::square(1));
     }
-    let f = KernelMorphology::new(method, MorphKernel::square(1)).with_kernels(kernels)?;
+    let mut f = KernelMorphology::new(method, MorphKernel::square(1)).with_kernels(kernels)?;
+    // `virtual_pixel`: how the picture continues past its border.
+    if let Some(rule) = p.str("virtual_pixel")? {
+        f = f.with_virtual_pixel(
+            crate::VirtualPixel::from_name(rule)
+                .ok_or_else(|| p.bad("virtual_pixel", "a virtual-pixel rule (edge, tile, …)"))?,
+        );
+    }
     Ok(Box::new(match p.get("iterations") {
         Some(v) if v.as_i64() == Some(-1) => f.until_stable(),
         Some(_) => f.with_iterations(p.u32("iterations", 1)?.min(4096)),

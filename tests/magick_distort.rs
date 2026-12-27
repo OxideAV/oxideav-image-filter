@@ -1,8 +1,8 @@
 //! `-distort` against `magick` 7.1.2 Q16-HDRI, live when the reference
 //! build is on the path. Point sampling (`-filter point -interpolate X`)
-//! is held to 45 dB (35 dB where a perspective horizon crosses the
-//! picture); EWA (the default resampler) to 35 dB — measured 55-73 dB on
-//! scaled / rotated pictures, 36 dB across a horizon.
+//! is held to 45 dB, sizes and page offsets of `-distort` and `+distort`
+//! included; EWA (the default resampler) to 40 dB — measured 46-98 dB on
+//! scaled / rotated pictures, 41-93 dB across a horizon.
 
 use std::process::Command;
 
