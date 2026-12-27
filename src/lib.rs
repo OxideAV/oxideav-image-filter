@@ -781,6 +781,7 @@ pub mod laplacian_of_gaussian;
 pub mod layout;
 pub mod level;
 pub mod linear_stretch;
+pub mod liquid_rescale;
 pub mod max_rgb;
 pub mod measure;
 pub mod modulate;
@@ -967,6 +968,7 @@ pub use laplacian::Laplacian;
 pub use laplacian_of_gaussian::{LaplacianOfGaussian, LogMode};
 pub use level::Level;
 pub use linear_stretch::LinearStretch;
+pub use liquid_rescale::LiquidRescale;
 pub use max_rgb::{MaxRgb, MaxRgbMode};
 pub use measure::{
     ChannelMoments, ChannelStatistics, ColorCount, CompareMetric, Comparison, ImageStatistics,

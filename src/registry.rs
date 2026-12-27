@@ -69,6 +69,7 @@ fn register_into(outer: &mut dyn FnMut(&str, oxideav_core::FilterFactory)) {
         ("sample", ResizeMode::Sample),
         ("scale", ResizeMode::Scale),
         ("adaptive-resize", ResizeMode::Adaptive),
+        ("liquid-rescale", ResizeMode::Liquid),
     ] {
         sink(
             name,
@@ -1104,6 +1105,7 @@ enum ResizeMode {
     Sample,
     Scale,
     Adaptive,
+    Liquid,
 }
 
 fn make_resize_mode(
@@ -1117,6 +1119,32 @@ fn make_resize_mode(
         ResizeMode::Thumbnail => Box::new(crate::Thumbnail::new(w, h)),
         ResizeMode::Scale => Box::new(crate::Scale::new(w, h)),
         ResizeMode::Adaptive => Box::new(crate::AdaptiveResize::new(w, h)),
+        ResizeMode::Liquid => {
+            // `delta_x`: the largest sideways step of a seam (0: straight);
+            // `rigidity`: the charge on each such step.
+            let p = params.as_object();
+            let mut f = crate::LiquidRescale::new(w, h);
+            if let Some(v) = p.and_then(|m| m.get("delta_x")) {
+                let d = v.as_u64().ok_or_else(|| {
+                    Error::invalid(format!(
+                        "job: filter '{name}': `delta_x` is a whole number of pixels (0: straight seams)"
+                    ))
+                })?;
+                f = f.with_delta_x(d.min(u32::MAX as u64) as u32);
+            }
+            if let Some(v) = p.and_then(|m| m.get("rigidity")) {
+                let r = v
+                    .as_f64()
+                    .filter(|r| r.is_finite() && *r >= 0.0)
+                    .ok_or_else(|| {
+                        Error::invalid(format!(
+                            "job: filter '{name}': `rigidity` is a number, 0 or more"
+                        ))
+                    })?;
+                f = f.with_rigidity(r as f32);
+            }
+            Box::new(f)
+        }
         ResizeMode::Sample => {
             // `offset`: one fraction for both axes or `[x, y]`, 0.5 the centre.
             let fraction = |v: &Value| -> Result<f32> {
@@ -9844,6 +9872,11 @@ mod tests {
             ("scale", json!({"width": 3, "height": 5}), (3, 5)),
             ("adaptive-resize", json!({"width": 7, "height": 2}), (7, 2)),
             ("adaptive-resize", json!({"geometry": "36@"}), (6, 6)),
+            (
+                "liquid-rescale",
+                json!({"width": 5, "height": 9, "delta_x": 1, "rigidity": 0.1}),
+                (5, 9),
+            ),
         ];
         for (name, params, (w, h)) in cases {
             let f = c

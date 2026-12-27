@@ -249,6 +249,21 @@ Four more reconstructions, each a filter of its own (pipeline names
   weighted by coverage and divided by the interpolated alpha, where the
   validator divides the unweighted interpolated colour by alpha (a
   constant grey 0.5 at alpha 0.2 comes back from it as 2.5).
+- **`LiquidRescale`** — content-aware rescaling by seam carving
+  (`-liquid-rescale`, registry name `liquid-rescale`): narrowing
+  removes, one after the other, the top-to-bottom paths of one pixel
+  per row whose removal joins the least different neighbours (the
+  forward energy of Rubinstein, Shamir and Avidan, on coverage-weighted
+  Rec. 601 luma); widening duplicates the cheapest disjoint paths, each
+  new pixel the coverage-weighted average of a path pixel and its right
+  neighbour, at most half the width per round. Rows are carved after
+  columns, on the transposed picture. `with_delta_x(0)` carves straight
+  columns / rows; `with_rigidity(r)` charges every sideways step. Flat
+  ground gives way before detail: a textured block on a flat ground
+  survives sample for sample while the ground can take the change
+  (held by the module's tests). The validator build has no
+  seam-carving delegate, so there is no comparison. Serial; 1 MP
+  narrowed by 5 % (57 seams) takes 174 ms.
 
 | filter | layouts taken natively | 8-bit | 16-bit | float | alpha |
 |---|---|---|---|---|---|
@@ -1410,6 +1425,7 @@ the best result, not at the validator's pixels.
 | `-poly` | `poly` | exact |
 | `-combine`, `-separate` | `combine_channels`, `separate` | RGB(A) and grey + alpha; CMYK pictures go through the layout routes |
 | `-channel-fx` | `channel_fx` | exchange, copy, constant, bare channel lists; exact. Lacks the `|` and `;` forms that emit several pictures |
+| `-liquid-rescale` | `LiquidRescale` (`liquid-rescale`) | own: forward-energy seam carving, both directions, `delta_x` 0 / 1, rigidity (the validator build lacks the delegate) |
 | `-compose` (70 operators) + placement | `Composite` | 65 operators within 45 dB of the validator on partial-alpha pictures (most identical), 5 defined here where the validator is degenerate; offset, gravity, tile, outside-overlay, channel mask; see *Two-input compositing* |
 
 ## Distortion and generators

@@ -57,6 +57,7 @@ pub fn all_single() -> Vec<Entry> {
             KernelMorphology::new(KernelMorphMethod::TopHat, MorphKernel::disk(1)),
         ),
         e("KernelMorphology(skeleton)", KernelMorphology::skeleton()),
+        e("LiquidRescale", LiquidRescale::new(5, 3)),
         e("LocalContrast", LocalContrast::new(2.0, 0.5)),
         e(
             "MeanShift",

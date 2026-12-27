@@ -67,7 +67,7 @@ a kernel averages colour across pixels of different coverage (`Blur`,
 `Sharpen`, `Unsharp`, `Resize` on the packed layouts, the distortions'
 EWA), the colour is weighted by it.
 
-186 of 188 catalogued filters take 16-bit and float pictures; the rest refuse a deep picture with a typed
+187 of 189 catalogued filters take 16-bit and float pictures; the rest refuse a deep picture with a typed
 `Unsupported` (never a silent narrowing). `tests/depth_support_table.rs`
 regenerates this table from the filters' own declarations and fails
 when a row here is out of date; `tests/depth_analytic.rs` and
@@ -102,6 +102,7 @@ sample directly.
 | `Enhance` | yes | yes | yes |  |
 | `KernelMorphology` | yes | yes | yes |  |
 | `KernelMorphology(skeleton)` | yes | yes | yes |  |
+| `LiquidRescale` | yes | yes | yes |  |
 | `LocalContrast` | yes | yes | yes |  |
 | `MeanShift` | yes | yes | yes |  |
 | `Polaroid` | yes | yes | yes |  |

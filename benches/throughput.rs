@@ -270,6 +270,10 @@ fn main() {
             )),
         ),
         (
+            "liquid-rescale -5% width",
+            Box::new(oxideav_image_filter::LiquidRescale::new(w - w / 20, h)),
+        ),
+        (
             "fx expression",
             Box::new(Fx::new("clamp(u * 1.2 - 0.1 * sin(i / 20))").expect("valid")),
         ),
