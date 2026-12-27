@@ -377,6 +377,29 @@ impl<'a> Source<'a> {
                     (self.at_n(ix + 1, iy + 1), tx * ty),
                 ])
             }
+            PixelInterpolate::Blend => {
+                // Per axis: the lower pixel up to a quarter, the upper
+                // from three quarters, both in between.
+                let span = |t: f32| -> (i64, i64) {
+                    if t <= 0.25 {
+                        (0, 0)
+                    } else if t >= 0.75 {
+                        (1, 1)
+                    } else {
+                        (0, 1)
+                    }
+                };
+                let ((x0, x1), (y0, y1)) = (span(tx), span(ty));
+                if x0 == x1 && y0 == y1 {
+                    return self.at_n(ix + x0, iy + y0);
+                }
+                self.blend(&[
+                    (self.at_n(ix + x0, iy + y0), 1.0),
+                    (self.at_n(ix + x1, iy + y0), 1.0),
+                    (self.at_n(ix + x0, iy + y1), 1.0),
+                    (self.at_n(ix + x1, iy + y1), 1.0),
+                ])
+            }
             PixelInterpolate::Mesh => {
                 if tx == 0.0 && ty == 0.0 {
                     return self.at_n(ix, iy);

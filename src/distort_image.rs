@@ -111,6 +111,10 @@ pub enum PixelInterpolate {
     /// ends differ least, read from the plane through the triangle's
     /// corners (no blending across the stronger edge).
     Mesh,
+    /// The nearest pixel within a quarter of a pixel of its centre,
+    /// otherwise the even mix of the two (or four) pixels the position
+    /// lies between.
+    Blend,
 }
 
 impl PixelInterpolate {
@@ -127,6 +131,7 @@ impl PixelInterpolate {
             "spline" => Self::Spline,
             "background" => Self::Background,
             "mesh" => Self::Mesh,
+            "blend" => Self::Blend,
             _ => return None,
         })
     }

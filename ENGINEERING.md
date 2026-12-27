@@ -1539,11 +1539,13 @@ filter used without the wrapper. `tests/magick_ops.rs` holds a 5 × 5
 box mean under twelve rules to one 8-bit code of `magick -virtual-pixel
 V -morphology Convolve`.
 
-**Reading one position** (`PixelInterpolate`, 10 rules): `Nearest`,
+**Reading one position** (`PixelInterpolate`, 11 rules): `Nearest`,
 `Integer`, `Bilinear`, `Catrom` (bicubic), `Spline` (cubic B-spline),
 `Mesh` (the 2 × 2 cell split along its flatter diagonal, read from the
 triangle's plane), `Average` / `Average9` / `Average16` (the mean of 4 /
-9 / 16 neighbours) and `Background`.
+9 / 16 neighbours), `Blend` (the nearest pixel within a quarter of a
+pixel of its centre, otherwise the even mix of the two or four pixels
+the position lies between) and `Background`.
 
 **Area resampling** (the default, `with_ewa(filter)`): the unit circle
 around an output pixel maps to first order onto the ellipse

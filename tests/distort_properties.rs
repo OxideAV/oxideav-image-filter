@@ -69,13 +69,14 @@ fn max_diff_inside(a: &FloatImage, b: &FloatImage, margin: u32) -> f32 {
     worst
 }
 
-const RESAMPLINGS: [Option<PixelInterpolate>; 8] = [
+const RESAMPLINGS: [Option<PixelInterpolate>; 9] = [
     None, // EWA
     Some(PixelInterpolate::Nearest),
     Some(PixelInterpolate::Integer),
     Some(PixelInterpolate::Bilinear),
     Some(PixelInterpolate::Catrom),
     Some(PixelInterpolate::Mesh),
+    Some(PixelInterpolate::Blend),
     Some(PixelInterpolate::Spline),
     Some(PixelInterpolate::Average),
 ];

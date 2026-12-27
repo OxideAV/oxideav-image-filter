@@ -490,6 +490,7 @@ fn interpolation_and_virtual_pixel_methods_match_magick() {
         "catrom",
         "spline",
         "mesh",
+        "blend",
     ] {
         let (want, _, _) = magick_rgba(&[
             "rose:",
