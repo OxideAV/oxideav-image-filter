@@ -18,7 +18,7 @@ frame-to-frame context. That's what separates it from sibling crates:
 
 ```toml
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-image-filter = "0.1.5"
 ```
 
