@@ -756,6 +756,8 @@ pub mod frame;
 pub mod frei_chen;
 pub mod function;
 pub mod fx;
+#[doc(hidden)]
+pub mod fx_colours;
 pub mod gabor;
 pub mod gamma;
 pub mod gradient_conic;

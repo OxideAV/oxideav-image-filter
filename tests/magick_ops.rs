@@ -402,6 +402,35 @@ fn fx_expressions_match_magick() {
         "sign(u-0.5)",
         "QuantumRange*u",
         "u*(1-u)*4",
+        // Colour constants.
+        "orange",
+        "u*lightblue",
+        "blue",
+        "green",
+        "(u+tomato)/2",
+        "#336699",
+        "#f80",
+        "u*#ffff80008000",
+        "rgb(10%,20%,30%)",
+        "rgb(26,51,77)",
+        "gray(50%)",
+        "hsl(120,100%,50%)",
+        "gray50",
+        "grey",
+        "DarkSlateGray",
+        // Picture statistics (qualified by the picture: the bare
+        // symbols read 0 in the validator's red channel).
+        "u.mean",
+        "u-u.mean.g+0.5",
+        "(u-u.minima)/(u.maxima-u.minima)",
+        "u.standard_deviation.b",
+        "u.median.r",
+        "u.kurtosis.g/4",
+        "u.skewness",
+        "(u-u.mean.r)/u.standard_deviation.r/4+0.5",
+        "u[0].maxima.b",
+        "luma",
+        "i/page.width+page.x",
     ];
     let mut bad = Vec::new();
     for e in exprs {

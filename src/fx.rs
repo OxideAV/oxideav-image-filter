@@ -36,6 +36,22 @@
 //!   (also `+= -= *= /=`), the value of the last statement being the
 //!   result; `while(cond, body)`, `for(init, cond, body)` and
 //!   `do(body, cond)` (a loop stops after 10 000 turns).
+//! - colour constants, each the current channel's value of that colour:
+//!   a name (`orange`, `LightBlue`, `gray50`; the CSS names, so `red`,
+//!   `green`, `blue`, `cyan`, `magenta` and `yellow` are colours — the
+//!   channels are the single letters), `#rgb` / `#rrggbb` /
+//!   `#rrrrggggbbbb` (with an optional alpha group), `rgb(…)`,
+//!   `rgba(…)`, `gray(…)` and `hsl(…)` with numbers on the 0–255 scale
+//!   or percentages;
+//! - statistics of a picture, worked out once when an expression names
+//!   one: `mean`, `standard_deviation` (over `n − 1`), `maxima`,
+//!   `minima`, `median` (the lower one of an even count), `kurtosis`
+//!   and `skewness` (the central moments over that deviation); alone
+//!   they are the mean over the channels (the extremes: over all), with
+//!   `.r` … one channel's; `u.mean`, `v.maxima.g`, `u[k].median` name
+//!   the picture;
+//! - `page.width`, `page.height` (the extent) and `page.x`, `page.y`
+//!   (`0`: a picture here carries no offset); `o` — alpha; `luma`.
 //!
 //! Integer output saturates to the code range; float output keeps the
 //! raw result. Rows are evaluated under the thread budget.
@@ -72,6 +88,172 @@ enum Expr {
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// A colour constant (normalised RGBA): the current channel's value.
+    Colour([f64; 4]),
+    /// A statistic of picture `image`: of one channel, or of all.
+    Stat {
+        image: usize,
+        kind: Stat,
+        channel: Option<usize>,
+    },
+}
+
+/// The picture statistics the language names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stat {
+    Mean,
+    Deviation,
+    Maxima,
+    Minima,
+    Median,
+    Kurtosis,
+    Skewness,
+}
+
+impl Stat {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "mean" => Self::Mean,
+            "standard_deviation" => Self::Deviation,
+            "maxima" => Self::Maxima,
+            "minima" => Self::Minima,
+            "median" => Self::Median,
+            "kurtosis" => Self::Kurtosis,
+            "skewness" => Self::Skewness,
+            _ => return None,
+        })
+    }
+}
+
+/// What may follow a picture symbol after a dot.
+enum Qualifier {
+    Channel(usize),
+    Stat(Stat, Option<usize>),
+}
+
+/// The statistics of one channel.
+#[derive(Clone, Copy, Debug, Default)]
+struct ChannelStats {
+    mean: f64,
+    deviation: f64,
+    maxima: f64,
+    minima: f64,
+    median: f64,
+    kurtosis: f64,
+    skewness: f64,
+}
+
+impl ChannelStats {
+    fn get(&self, kind: Stat) -> f64 {
+        match kind {
+            Stat::Mean => self.mean,
+            Stat::Deviation => self.deviation,
+            Stat::Maxima => self.maxima,
+            Stat::Minima => self.minima,
+            Stat::Median => self.median,
+            Stat::Kurtosis => self.kurtosis,
+            Stat::Skewness => self.skewness,
+        }
+    }
+
+    /// Of `n` samples: the mean; the sample standard deviation (`n − 1`);
+    /// the extremes; the lower median; the third and fourth central
+    /// moments over that deviation's cube and fourth power (the latter
+    /// less 3) — the definitions measured on the validator.
+    fn of(mut values: Vec<f64>) -> Self {
+        let n = values.len();
+        if n == 0 {
+            return Self::default();
+        }
+        let mean = values.iter().sum::<f64>() / n as f64;
+        let moment = |k: i32| values.iter().map(|v| (v - mean).powi(k)).sum::<f64>() / n as f64;
+        let deviation = if n > 1 {
+            (moment(2) * n as f64 / (n - 1) as f64).sqrt()
+        } else {
+            0.0
+        };
+        let (skewness, kurtosis) = if deviation > 0.0 {
+            (
+                moment(3) / deviation.powi(3),
+                moment(4) / deviation.powi(4) - 3.0,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        values.sort_by(f64::total_cmp);
+        Self {
+            mean,
+            deviation,
+            maxima: values[n - 1],
+            minima: values[0],
+            median: values[(n - 1) / 2],
+            kurtosis,
+            skewness,
+        }
+    }
+}
+
+/// The statistics of a picture: each channel's, and the whole
+/// picture's (the mean of the channels' figures; the extremes of all).
+struct ImageStats {
+    channels: Vec<ChannelStats>,
+    whole: ChannelStats,
+}
+
+impl ImageStats {
+    fn of(img: &FloatImage) -> Self {
+        let ch = img.channels();
+        let channels: Vec<ChannelStats> = (0..ch)
+            .map(|c| {
+                ChannelStats::of(
+                    img.samples()
+                        .iter()
+                        .skip(c)
+                        .step_by(ch)
+                        .map(|&v| v as f64)
+                        .collect(),
+                )
+            })
+            .collect();
+        let n = ch.max(1) as f64;
+        let mean_of = |f: fn(&ChannelStats) -> f64| channels.iter().map(f).sum::<f64>() / n;
+        let whole = ChannelStats {
+            mean: mean_of(|s| s.mean),
+            deviation: mean_of(|s| s.deviation),
+            maxima: channels.iter().map(|s| s.maxima).fold(f64::MIN, f64::max),
+            minima: channels.iter().map(|s| s.minima).fold(f64::MAX, f64::min),
+            median: mean_of(|s| s.median),
+            kurtosis: mean_of(|s| s.kurtosis),
+            skewness: mean_of(|s| s.skewness),
+        };
+        Self { channels, whole }
+    }
+
+    /// The figure for channel `c` in the language's numbering (a grey
+    /// picture's one channel stands for every colour; a missing alpha
+    /// is opaque throughout).
+    fn get(&self, kind: Stat, c: Option<usize>) -> f64 {
+        let ch = self.channels.len();
+        match c {
+            None => self.whole.get(kind),
+            Some(_) if ch == 0 => 0.0,
+            Some(3) if ch < 4 => match kind {
+                Stat::Mean | Stat::Maxima | Stat::Minima | Stat::Median => 1.0,
+                _ => 0.0,
+            },
+            Some(c) => self.channels[if ch == 1 { 0 } else { c.min(ch - 1) }].get(kind),
+        }
+    }
+}
+
+/// Statistics of each picture of the list, worked out when first asked
+/// for (an expression that names none costs nothing).
+struct StatsCache(Vec<std::sync::OnceLock<ImageStats>>);
+
+impl StatsCache {
+    fn new(pictures: usize) -> Self {
+        Self((0..pictures.max(1)).map(|_| Default::default()).collect())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -322,6 +504,27 @@ impl Parser<'_> {
         String::from_utf8_lossy(&self.s[start..self.pos]).to_string()
     }
 
+    /// A `.channel`, `.statistic` or `.statistic.channel` after a
+    /// picture symbol.
+    fn qualifier(&mut self) -> Result<Option<Qualifier>, Error> {
+        let dotted_name = self.peek() == Some(b'.')
+            && self
+                .s
+                .get(self.pos + 1)
+                .is_some_and(|c| c.is_ascii_alphabetic());
+        if !dotted_name {
+            return Ok(None);
+        }
+        let mark = self.pos;
+        self.pos += 1;
+        let name = self.ident();
+        if let Some(kind) = Stat::from_name(&name) {
+            return Ok(Some(Qualifier::Stat(kind, self.channel_suffix()?)));
+        }
+        self.pos = mark;
+        Ok(self.channel_suffix()?.map(Qualifier::Channel))
+    }
+
     fn channel_suffix(&mut self) -> Result<Option<usize>, Error> {
         if self.peek() == Some(b'.')
             && self
@@ -335,7 +538,7 @@ impl Parser<'_> {
                 "r" | "red" | "c" | "cyan" => 0,
                 "g" | "green" | "m" | "magenta" => 1,
                 "b" | "blue" | "y" | "yellow" => 2,
-                "a" | "alpha" | "opacity" => 3,
+                "a" | "alpha" | "opacity" | "o" => 3,
                 other => return Err(perr(format!("unknown channel '{other}'"))),
             }));
         }
@@ -383,8 +586,16 @@ impl Parser<'_> {
                         let Expr::Num(k) = x else {
                             return Err(perr("a picture index must be a number"));
                         };
-                        let channel = self.channel_suffix()?;
-                        return Ok(Expr::Image(k.max(0.0) as usize, channel));
+                        let image = k.max(0.0) as usize;
+                        return Ok(match self.qualifier()? {
+                            Some(Qualifier::Stat(kind, channel)) => Expr::Stat {
+                                image,
+                                kind,
+                                channel,
+                            },
+                            Some(Qualifier::Channel(c)) => Expr::Image(image, Some(c)),
+                            None => Expr::Image(image, None),
+                        });
                     }
                     self.expect(",")?;
                     let y = self.ternary()?;
@@ -397,6 +608,34 @@ impl Parser<'_> {
                         y: Box::new(y),
                         channel,
                     });
+                }
+                // A functional colour: `rgb(10%, 20%, 30%)`, `hsl(…)`, ….
+                if self.peek() == Some(b'(')
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "rgb"
+                            | "rgba"
+                            | "srgb"
+                            | "srgba"
+                            | "gray"
+                            | "grey"
+                            | "graya"
+                            | "greya"
+                            | "hsl"
+                            | "hsla"
+                    )
+                {
+                    let start = self.pos + 1;
+                    let end = self.s[start..]
+                        .iter()
+                        .position(|&b| b == b')')
+                        .map(|n| start + n)
+                        .ok_or_else(|| perr(format!("{name}( is not closed")))?;
+                    let body = String::from_utf8_lossy(&self.s[start..end]).to_string();
+                    self.pos = end + 1;
+                    return crate::fx_colours::functional(&name.to_ascii_lowercase(), &body)
+                        .map(Expr::Colour)
+                        .ok_or_else(|| perr(format!("'{name}({body})' is not a colour")));
                 }
                 if self.peek() == Some(b'(') {
                     self.pos += 1;
@@ -463,22 +702,54 @@ impl Parser<'_> {
                     return Ok(Expr::Call(name, args));
                 }
                 if name == "u" || name == "p" || name == "s" {
-                    if let Some(c) = self.channel_suffix()? {
-                        return Ok(Expr::Var(Var::Channel(c)));
-                    }
-                    return Ok(Expr::Var(Var::U));
+                    return Ok(match self.qualifier()? {
+                        Some(Qualifier::Stat(kind, channel)) => Expr::Stat {
+                            image: 0,
+                            kind,
+                            channel,
+                        },
+                        Some(Qualifier::Channel(c)) => Expr::Var(Var::Channel(c)),
+                        None => Expr::Var(Var::U),
+                    });
                 }
                 if name == "v" {
-                    return Ok(Expr::Image(1, self.channel_suffix()?));
+                    return Ok(match self.qualifier()? {
+                        Some(Qualifier::Stat(kind, channel)) => Expr::Stat {
+                            image: 1,
+                            kind,
+                            channel,
+                        },
+                        Some(Qualifier::Channel(c)) => Expr::Image(1, Some(c)),
+                        None => Expr::Image(1, None),
+                    });
+                }
+                // A statistic of the first picture: `mean`, `maxima.g`, ….
+                if let Some(kind) = Stat::from_name(&name) {
+                    return Ok(Expr::Stat {
+                        image: 0,
+                        kind,
+                        channel: self.channel_suffix()?,
+                    });
+                }
+                // The page: a float picture has no offset.
+                if name == "page" {
+                    self.expect(".")?;
+                    return Ok(match self.ident().as_str() {
+                        "width" => Expr::Var(Var::W),
+                        "height" => Expr::Var(Var::H),
+                        "x" | "y" => Expr::Num(0.0),
+                        other => return Err(perr(format!("unknown page attribute '{other}'"))),
+                    });
                 }
                 if let Some(slot) = self.locals.iter().position(|l| *l == name) {
                     return Ok(Expr::Local(slot));
                 }
                 Ok(match name.as_str() {
-                    "r" | "red" | "c" | "cyan" => Expr::Var(Var::Channel(0)),
-                    "g" | "green" | "m" | "magenta" => Expr::Var(Var::Channel(1)),
-                    "b" | "blue" | "y" | "yellow" => Expr::Var(Var::Channel(2)),
-                    "a" | "alpha" | "opacity" => Expr::Var(Var::Channel(3)),
+                    // (The spelled-out colour names are colours, below.)
+                    "r" | "c" => Expr::Var(Var::Channel(0)),
+                    "g" | "m" => Expr::Var(Var::Channel(1)),
+                    "b" | "y" => Expr::Var(Var::Channel(2)),
+                    "a" | "o" | "alpha" | "opacity" => Expr::Var(Var::Channel(3)),
                     "i" => Expr::Var(Var::I),
                     "j" => Expr::Var(Var::J),
                     "w" => Expr::Var(Var::W),
@@ -488,13 +759,29 @@ impl Parser<'_> {
                     // Measured: magick's 16-bit quantum range, even in HDRI.
                     "QuantumRange" => Expr::Num(65535.0),
                     "QuantumScale" => Expr::Num(1.0 / 65535.0),
-                    "intensity" | "luminance" | "lightness" => Expr::Var(Var::Intensity),
+                    "intensity" | "luminance" | "lightness" | "luma" => Expr::Var(Var::Intensity),
                     "hue" => Expr::Var(Var::Hue),
                     "saturation" => Expr::Var(Var::Saturation),
                     "t" => Expr::Num(0.0),
                     "n" => Expr::Var(Var::Count),
-                    other => return Err(perr(format!("unknown symbol '{other}'"))),
+                    // A colour by name (a function's name alone is not one).
+                    other => match crate::fx_colours::named(other) {
+                        Some(colour) if !FUNCTIONS.contains(&other) => Expr::Colour(colour),
+                        _ => return Err(perr(format!("unknown symbol '{other}'"))),
+                    },
                 })
+            }
+            Some(b'#') => {
+                let start = self.pos + 1;
+                let mut end = start;
+                while end < self.s.len() && self.s[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                let digits = String::from_utf8_lossy(&self.s[start..end]).to_string();
+                self.pos = end;
+                crate::fx_colours::hex(&digits)
+                    .map(Expr::Colour)
+                    .ok_or_else(|| perr(format!("'#{digits}' is not a colour")))
             }
             Some(c) => Err(perr(format!("unexpected '{}' at {}", c as char, self.pos))),
         }
@@ -537,6 +824,16 @@ const RESERVED: &[&str] = &[
     "saturation",
     "QuantumRange",
     "QuantumScale",
+    "o",
+    "luma",
+    "page",
+    "mean",
+    "standard_deviation",
+    "maxima",
+    "minima",
+    "median",
+    "kurtosis",
+    "skewness",
 ];
 
 struct Ctx<'a> {
@@ -544,6 +841,7 @@ struct Ctx<'a> {
     /// Every picture of the list (`img` is the first).
     images: &'a [&'a FloatImage],
     locals: &'a [std::cell::Cell<f64>],
+    stats: &'a StatsCache,
     x: u32,
     y: u32,
     c: usize,
@@ -634,6 +932,17 @@ fn eval(e: &Expr, cx: &Ctx) -> f64 {
             cx.y as f64,
             channel.unwrap_or(cx.c),
         ),
+        Expr::Colour(rgba) => rgba[cx.c.min(3)],
+        Expr::Stat {
+            image,
+            kind,
+            channel,
+        } => {
+            let k = if *image < cx.stats.0.len() { *image } else { 0 };
+            cx.stats.0[k]
+                .get_or_init(|| ImageStats::of(cx.image(k)))
+                .get(*kind, *channel)
+        }
         Expr::Local(slot) => cx.locals[*slot].get(),
         Expr::Assign(slot, value) => {
             let v = eval(value, cx);
@@ -870,6 +1179,7 @@ impl Fx {
                 img,
                 images: &[img],
                 locals: &locals,
+                stats: &StatsCache::new(1),
                 x,
                 y,
                 c,
@@ -898,6 +1208,7 @@ impl Fx {
         let mut out = img.clone();
         let (ch, cc) = (img.channels(), img.color_channels());
         let row = img.width() as usize * ch;
+        let stats = StatsCache::new(images.len());
         crate::exec::par_rows(out.samples_mut(), row.max(1), |y, line| {
             let locals = vec![std::cell::Cell::new(0.0); self.locals];
             for (x, px) in line.chunks_exact_mut(ch).enumerate() {
@@ -907,6 +1218,7 @@ impl Fx {
                         img,
                         images,
                         locals: &locals,
+                        stats: &stats,
                         x: x as u32,
                         y: y as u32,
                         c,
@@ -1035,5 +1347,84 @@ mod tests {
         let out = Fx::new("v").unwrap().apply_float(&u);
         assert_eq!(out.samples(), u.samples());
         assert!(Fx::new("u").unwrap().apply_images(&[]).is_err());
+    }
+
+    #[test]
+    fn colour_constants_are_the_current_channels_value() {
+        let img = FloatImage::from_samples(1, 1, 3, vec![0.5, 0.5, 0.5]).unwrap();
+        let eval = |e: &str| {
+            let o = Fx::new(e).unwrap().apply_float(&img);
+            [o.samples()[0], o.samples()[1], o.samples()[2]]
+        };
+        assert_eq!(eval("orange"), [1.0, 165.0 / 255.0, 0.0]);
+        assert_eq!(eval("blue"), [0.0, 0.0, 1.0]);
+        assert_eq!(eval("#336699"), [0.2, 0.4, 0.6]);
+        assert_eq!(eval("u*#f00"), [0.5, 0.0, 0.0]);
+        assert_eq!(eval("rgb(10%, 20%, 30%)"), [0.1, 0.2, 0.3]);
+        assert_eq!(eval("gray(50%)+0"), [0.5, 0.5, 0.5]);
+        assert_eq!(eval("hsl(240,100%,50%)"), [0.0, 0.0, 1.0]);
+        assert_eq!(eval("LightBlue"), eval("lightblue"));
+        // The single letters stay channels.
+        assert_eq!(eval("r+g+b"), [1.5, 1.5, 1.5]);
+        // A user variable hides a colour of the same name.
+        assert_eq!(eval("gold=0.25; gold"), [0.25, 0.25, 0.25]);
+        for bad in ["nosuchcolour", "#12345", "rgb(1,2)", "tan", "#"] {
+            assert!(Fx::new(bad).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn statistics_of_the_picture() {
+        // Six pixels, RGBA; the figures are the validator's for them.
+        let px: [[f32; 4]; 6] = [
+            [0.1, 0.2, 0.3, 0.9],
+            [0.5, 0.6, 0.7, 0.8],
+            [0.25, 0.75, 0.5, 1.0],
+            [0.9, 0.05, 0.4, 0.6],
+            [0.3, 0.3, 0.9, 0.2],
+            [0.0, 1.0, 0.6, 0.7],
+        ];
+        let img = FloatImage::from_samples(3, 2, 4, px.concat()).unwrap();
+        let eval = |e: &str| Fx::new(e).unwrap().eval_at(&img, 0, 0, 1);
+        let near = |e: &str, want: f64| {
+            let got = eval(e);
+            assert!((got - want).abs() < 2e-5, "{e}: {got} is not {want}");
+        };
+        near("u.mean", 0.52292);
+        near("mean", 0.52292);
+        near("mean.g", 0.48333);
+        near("u.mean.g", 0.48333);
+        near("mean.a", 0.7);
+        near("maxima", 1.0);
+        near("maxima.r", 0.9);
+        near("minima", 0.0);
+        near("minima.g", 0.05);
+        near("standard_deviation", 0.29587);
+        near("standard_deviation.b", 0.21602);
+        near("median", 0.4375);
+        near("median.a", 0.7);
+        near("kurtosis", -1.44407);
+        near("kurtosis.r", -1.24328);
+        near("skewness", 0.0932);
+        near("skewness.g", 0.17006);
+        near("u[0].mean.g", 0.48333);
+        near("page.width*page.height", 6.0);
+        near("o", 0.9);
+        near("luma", 0.212_656 * 0.1 + 0.715_158 * 0.2 + 0.072_186 * 0.3);
+        // A second picture's statistics.
+        let other = FloatImage::from_samples(1, 1, 3, vec![0.2, 0.4, 0.6]).unwrap();
+        let out = Fx::new("v.mean + u[1].maxima.b")
+            .unwrap()
+            .apply_images(&[img.clone(), other])
+            .unwrap();
+        assert!((out.samples()[0] - 1.0).abs() < 1e-6);
+        // A flat picture has no spread.
+        let flat = FloatImage::from_samples(2, 2, 1, vec![0.3; 4]).unwrap();
+        let f = |e: &str| Fx::new(e).unwrap().eval_at(&flat, 0, 0, 0);
+        assert_eq!(f("standard_deviation"), 0.0);
+        assert_eq!(f("kurtosis + skewness"), 0.0);
+        assert!((f("mean.a") - 1.0).abs() < 1e-12);
+        assert!(Fx::new("u.nosuch").is_err());
+        assert!(Fx::new("page.depth").is_err());
     }
 }

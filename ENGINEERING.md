@@ -1395,7 +1395,7 @@ the best result, not at the validator's pixels.
 
 | operation | here | status |
 |---|---|---|
-| `-fx` | `Fx` (`fx`) | expression language: numbers, `u` / `v` / `p[]` / `p{}` / `u[k]`, channel symbols, `i j w h t n`, `hue` / `saturation` / `intensity`, operators, `?:`, 37 functions, `;` statements with variables, `while` / `for` / `do` / `if`; listed forms exact; rows under the thread budget. Lacks colour-name constants and the `page` / `resolution` / statistics symbols |
+| `-fx` | `Fx` (`fx`) | expression language: numbers, `u` / `v` / `p[]` / `p{}` / `u[k]`, channel symbols, `i j w h t n`, `hue` / `saturation` / `intensity`, operators, `?:`, 37 functions, `;` statements with variables, `while` / `for` / `do` / `if`, colour constants (names, `#hex`, `rgb()` / `gray()` / `hsl()`), picture statistics (`mean`, `standard_deviation`, `maxima`, `minima`, `median`, `kurtosis`, `skewness`, per picture and per channel), `page.*`; 72 listed forms exact; rows under the thread budget. The spelled-out `red` … `yellow` are colours, as in the validator (the channels are `r g b a`, `c m y`). Lacks `resolution` and `depth` (a picture here carries neither) |
 | `-sparse-color` | `SparseColor` | Barycentric, Bilinear, Shepards, Inverse, Voronoi, Manhattan |
 | `-color-threshold`, `-random-threshold`, `-range-threshold`, `-white-threshold`, `-black-threshold` | `ColorThreshold`, `RandomThreshold`, `RangeThreshold`, `WhiteThreshold`, `BlackThreshold` | exact (`-random-threshold` by distribution: own generator) |
 | `-ordered-dither` + named maps | `OrderedDither`, `ThresholdMap` | all 19 maps exact at 2, 3 and 6 levels; plus generated clustered-dot and blue-noise maps |
@@ -1590,7 +1590,7 @@ honour an explicit centre, which the validator build reads and then
 ignores.
 
 Also from the `-fx` family of operations: `Fx` (an expression evaluator,
-46 forms matching `magick`), `SparseColor` (six methods, bit-exact),
+72 forms matching `magick`), `SparseColor` (six methods, bit-exact),
 `connected_components` / `ConnectedComponents`, `Kmeans`, `AddNoise`
 (seven distributions matched in mean and deviation), `fourier`
 (magnitude / phase DFT pair), `OrderedDither` (threshold maps with
