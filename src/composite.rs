@@ -624,6 +624,8 @@ impl Composite {
         let map_ctx = MapContext::new(self, &d, &s, ox, oy);
         let (sw, sh) = (s.width() as i64, s.height() as i64);
         let tile = self.tile && sw > 0 && sh > 0;
+        // The commonest operator skips the dispatch over all seventy.
+        let plain_over = self.op == CompositeOp::Over;
         // Rows are independent: each output pixel reads only the two
         // input pictures.
         crate::exec::par_rows(out.samples_mut(), dw as usize * 4, |y, row| {
@@ -647,7 +649,9 @@ impl Composite {
                 };
                 let dpx = d.pixel(x, y);
                 let dp = [dpx[0], dpx[1], dpx[2], dpx[3]];
-                let r = if self.op.is_map() {
+                let r = if plain_over {
+                    over(sp, dp)
+                } else if self.op.is_map() {
                     // A map says nothing outside its own extent.
                     if inside {
                         map_ctx.sample(self.op, x, y, sp, dp)
@@ -1081,6 +1085,7 @@ fn over_alpha(sa: f32, da: f32) -> f32 {
 }
 
 /// Porter–Duff over: `s` over `d`, straight colour out.
+#[inline]
 fn over(s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
     let (sa, da) = (s[3], d[3]);
     let a = sa + da * (1.0 - sa);

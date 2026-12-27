@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `LiquidRescale` (`liquid-rescale`): content-aware rescaling by seam
+  carving — forward-energy seams on coverage-weighted luma, narrowing
+  and widening in both directions, `with_delta_x(0)` for straight
+  seams, `with_rigidity`. 8-bit, 16-bit and float.
+- `WithVirtualPixel` and `VirtualExtent` (`virtual-pixel`,
+  `virtual-extent`): any filter that keeps the picture's extent runs
+  under one of the 15 virtual-pixel rules (tile, mirror, a colour, …)
+  instead of repeating the border pixel; `virtual_extent::extend` grows
+  a float picture by a margin read under a rule.
+- `KernelMorphology::with_virtual_pixel`: the picture continued past
+  its border, re-read before each pass of each kernel.
+- `MorphKernel::named` / `KernelMorphology::with_named`: the named
+  kernels — `octagon`, `cross`, `ring`, `peaks` and the hit-and-miss
+  families `edges`, `corners`, `diagonals`, `lineends`,
+  `linejunctions`, `ridges`, `convexhull`, `thinse`,
+  `skeleton[:1|2|3]`; also `MorphKernel::octagon`, `cross`, `ring`,
+  `peaks`. The `morphology` pipeline filter reads the names and takes
+  `virtual_pixel`.
+- `Fx`: colour constants (CSS names, `grayN`, `#hex`, `rgb()`,
+  `rgba()`, `gray()`, `hsl()`), picture statistics (`mean`,
+  `standard_deviation`, `maxima`, `minima`, `median`, `kurtosis`,
+  `skewness`, per picture and per channel: `u.mean.g`, `v.maxima`),
+  `page.width` / `height` / `x` / `y`, `o`, `luma`.
+- `channel_fx_list`: `;` for several result pictures, `|` to read the
+  next picture of a list.
+- `PixelInterpolate::Blend`.
+- `ReverseMap::horizon`: a mapping states the line its defined region
+  ends at, and the renderer blends the pixels on it.
+
+### Changed
+
+- `Composite`: `DivideDst` / `DivideSrc`, `ModulusAdd` /
+  `ModulusSubtract`, `Reflect`, `HardMix`, `Blend` with arguments,
+  `Bumpmap` and `CopyBlack` fold partial alpha by the rules measured on
+  a grid of colour / coverage probes; `Hue`, `Saturate`, `Luminize`,
+  `Colorize` and `Modulate` work in the hexagonal hue–chroma–luma model
+  (chroma `max − min`, Rec. 601 luma) and no longer blend the colour by
+  coverage. 65 of the 70 operators are now within 45 dB of the
+  validator on partial-alpha pictures (48 before); the remaining five
+  (`SoftLight`, `DarkenIntensity`, `LightenIntensity`, `Rmse`,
+  `Threshold`) are defined here because the validator build's result
+  is degenerate. `DarkenIntensity` / `LightenIntensity` now return the
+  whole pixel of lower / higher intensity.
+- `Composite` map operators: `Displace` and `Distort` take pixels of
+  displacement at a full map value (default: half the map's extent,
+  was 20) and read coverage-weighted bilinear with the map's alpha
+  scaling the result's; `Distort` offsets from the map's centre; `Blur`
+  is a Gaussian ellipse of the map's deviations (at least half a
+  pixel), with an optional turn, and returns the destination when it
+  has no arguments.
+- `DistortImage`: the pixels a perspective horizon passes through are
+  blended towards the matte colour (36.8 → 110.9 dB against the
+  validator with point sampling; 35–37 → 41–93 dB with area
+  resampling). The `+distort` windows of `Polar`, `DePolar`,
+  `Cylinder2Plane` and `Plane2Cylinder` follow the measured rules and
+  `BilinearForward` keeps the input window; a `Polar` / `DePolar`
+  radius of `0` reaches the nearest edge and a negative one the
+  farthest corner; `Resize` reads the picture's own edge under every
+  virtual-pixel rule (38.4 → 108.5 dB on an enlargement).
+- `Fx`: the spelled-out `red`, `green`, `blue`, `cyan`, `magenta` and
+  `yellow` are colour constants, as the validator reads them; the
+  channels are `r`, `g`, `b`, `a` (and `c`, `m`, `y`, `o`).
+- `MorphKernel::parse("cross:r")` is the diagonal cross with radius 2
+  by default (it was an alias of `plus`).
+
+### Performance
+
+- `Composite` with `Over` skips the dispatch over the seventy
+  operators: 1 MP serial 7.4 → 5.4 ms at 8 bits, 8.4 → 6.6 ms at 16.
+- No other hot path moved (`benches/throughput.rs`, 1 MP serial,
+  before / after): blur r3 7.0 / 6.2 ms, resize ½ Lanczos 4.6 / 4.6,
+  distort SRT area 84 / 80–87, distort perspective area 126 / 119–122,
+  fx expression 157 / 150–154, kernel morphology 91 / 90. The horizon
+  blend costs nothing for a mapping without one. `LiquidRescale`
+  narrows 1 MP by 5 % in 174 ms.
+
 ## [0.1.6](https://github.com/OxideAV/oxideav-image-filter/compare/v0.1.5...v0.1.6) - 2026-12-13
 
 ### Other

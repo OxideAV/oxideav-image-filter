@@ -52,6 +52,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Compositing, distortion, content-aware resizing
+
+A few of the operations beyond the pointwise and window filters; the
+[engineering notes](ENGINEERING.md) list every one with its parameters
+and how it was verified.
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use oxideav_image_filter::deep::FloatImage;
+    use oxideav_image_filter::{
+        Blur, Composite, CompositeOp, DistortImage, DistortMethod, Fx, Gravity, KernelMorphMethod,
+        KernelMorphology, LiquidRescale, VirtualPixel, WithVirtualPixel,
+    };
+
+    let picture = FloatImage::new(64, 48, 4);
+    let overlay = FloatImage::new(16, 16, 4);
+
+    // 70 compose operators with offset, gravity, tiling and a channel mask.
+    let composed = Composite::new(CompositeOp::Overlay)
+        .with_gravity(Gravity::SouthEast)
+        .with_offset(-4, -4)
+        .compose_float(&picture, &overlay);
+
+    // One distortion engine: 17 methods, 15 edge rules, area resampling.
+    let fitted = DistortImage::new(DistortMethod::ScaleRotateTranslate, vec![1.2, 25.0])
+        .with_bestfit(true)
+        .with_virtual_pixel(VirtualPixel::Transparent)
+        .distort(&composed)?;
+
+    // Any extent-keeping filter under an edge rule: a blur that wraps.
+    let seamless = WithVirtualPixel::new(Blur::new(4), VirtualPixel::Tile, 4).apply_float(&picture)?;
+
+    // Seam carving: narrower without squeezing the detail.
+    let narrow = LiquidRescale::new(48, 48).apply_float(&seamless);
+
+    // Named morphology kernels and per-pixel expressions.
+    let pruned = KernelMorphology::with_named(KernelMorphMethod::Thinning, "lineends")?
+        .apply_float(&narrow);
+    let tinted = Fx::new("(u - u.mean) * 1.5 + orange / 2")?.apply_float(&pruned);
+    assert_eq!((tinted.width(), tinted.height()), (48, 48));
+    assert!(fitted.image.width() > 64);
+    Ok(())
+}
+```
+
 ## Depth support
 
 Every filter runs at the precision of the picture it is given. An 8-bit
