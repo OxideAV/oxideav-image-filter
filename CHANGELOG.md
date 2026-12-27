@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/OxideAV/oxideav-image-filter/compare/v0.1.6...v0.1.7) - 2026-12-27
+
+### Other
+
+- README, CHANGELOG: this round's operations; Composite Over without the operator dispatch
+- several result pictures and further source pictures
+- named kernel sets and shapes, virtual-pixel rule per pass
+- colour constants, picture statistics, page symbols
+- Blend pixel interpolation
+- Virtual-pixel rules for every extent-keeping filter
+- horizon blending, per-method best-fit windows, resize edge rule
+- content-aware rescaling by seam carving
+- partial-alpha rules of the quotient, modulus, reflect, hard-mix, blend and hue / chroma / luma operators; map operators by their arguments
+
 ### Added
 
 - `LiquidRescale` (`liquid-rescale`): content-aware rescaling by seam
