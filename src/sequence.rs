@@ -360,12 +360,52 @@ pub fn poly(images: &[FloatImage], terms: &[(f64, f64)]) -> Result<FloatImage, E
 /// `gray` is the first channel). Naming `alpha` on a picture without
 /// one adds an opaque alpha channel first; a grey picture is widened to
 /// colour when a colour channel other than the first is named.
+///
+/// This is the one-picture form: an expression with `;` gives several
+/// pictures and is refused here — [`channel_fx_list`] runs it, and
+/// reads further pictures with `|`.
 pub fn channel_fx(image: &FloatImage, expression: &str) -> Result<FloatImage, Error> {
+    let mut out = channel_fx_list(std::slice::from_ref(image), expression)?;
+    if out.len() != 1 {
+        return Err(Error::invalid(format!(
+            "oxideav-image-filter: channel-fx: '{expression}' gives {} pictures; \
+             use channel_fx_list",
+            out.len()
+        )));
+    }
+    Ok(out.remove(0))
+}
+
+/// `-channel-fx` on a list of pictures: the steps of [`channel_fx`]
+/// with two more separators.
+///
+/// - `|` — read the following steps from the next picture of the list
+///   (the last one again once the list is used up): `red | green | blue`
+///   on three pictures builds one from the first's red, the second's
+///   green and the third's blue; `| red=>alpha` copies the second
+///   picture's red into the first's alpha.
+/// - `;` — finish a result picture and start another: `red; green;
+///   blue` separates a picture into three grey ones.
+///
+/// Every result starts as the first picture and has its extent; the
+/// pictures must agree on extent. A result's steps write its channels
+/// as [`channel_fx`] describes; the picture being read is carried over
+/// from one result to the next.
+pub fn channel_fx_list(images: &[FloatImage], expression: &str) -> Result<Vec<FloatImage>, Error> {
     let bad = |what: &str| {
         Error::invalid(format!(
             "oxideav-image-filter: channel-fx: {what} in '{expression}'"
         ))
     };
+    let Some(first) = images.first() else {
+        return Err(bad("no picture to read"));
+    };
+    if images
+        .iter()
+        .any(|i| (i.width(), i.height()) != (first.width(), first.height()))
+    {
+        return Err(bad("the pictures differ in extent"));
+    }
     let channel = |name: &str| -> Result<usize, Error> {
         Ok(match name.trim().to_ascii_lowercase().as_str() {
             "red" | "r" | "gray" | "grey" | "0" => 0,
@@ -375,108 +415,135 @@ pub fn channel_fx(image: &FloatImage, expression: &str) -> Result<FloatImage, Er
             other => return Err(bad(&format!("unknown channel '{other}'"))),
         })
     };
+    #[derive(Clone, Copy)]
     enum Step {
         Swap(usize, usize),
         Copy(usize, usize),
         Set(usize, f32),
         Take(usize),
     }
-    let mut steps = Vec::new();
-    for step in expression
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        steps.push(if let Some((a, b)) = step.split_once("<=>") {
-            Step::Swap(channel(a)?, channel(b)?)
-        } else if let Some((a, b)) = step.split_once("=>") {
-            Step::Copy(channel(a)?, channel(b)?)
-        } else if let Some((a, value)) = step.split_once('=') {
-            let value = value.trim();
-            let v = match value.strip_suffix('%') {
-                Some(pc) => pc.trim().parse::<f32>().map(|p| p / 100.0),
-                None => value.parse::<f32>(),
+    // The picture being read; `|` moves it on, `;` leaves it.
+    let mut reading = 0usize;
+    let mut results = Vec::new();
+    for segment in expression.split(';') {
+        // (step, picture it reads)
+        let mut steps: Vec<(Step, usize)> = Vec::new();
+        for (n, part) in segment.split('|').enumerate() {
+            if n > 0 {
+                reading = (reading + 1).min(images.len() - 1);
             }
-            .map_err(|_| bad(&format!("bad value '{value}'")))?;
-            Step::Set(channel(a)?, v)
-        } else {
-            Step::Take(channel(step)?)
-        });
-    }
-    // The layout that holds every channel named (layouts only grow).
-    let mut needs_alpha = image.has_alpha();
-    let mut needs_colour = image.color_channels() == 3;
-    let mut bare = 0usize;
-    for s in &steps {
-        let named: &[usize] = match s {
-            Step::Swap(a, b) | Step::Copy(a, b) => &[*a, *b],
-            Step::Set(a, _) => &[*a],
-            Step::Take(a) => {
-                bare += 1;
-                &[*a, bare - 1]
-            }
-        };
-        needs_alpha |= named.contains(&3);
-        needs_colour |= named.iter().any(|c| (1..3).contains(c));
-    }
-    let single_take = matches!(steps.as_slice(), [Step::Take(_)]);
-    if single_take {
-        // One bare name: that channel as grey (opaque when there is no
-        // alpha to take).
-        let Step::Take(a) = steps[0] else {
-            unreachable!()
-        };
-        let ch = image.channels();
-        let data = image
-            .samples()
-            .chunks_exact(ch)
-            .map(|px| match a {
-                3 if image.has_alpha() => px[ch - 1],
-                3 => 1.0,
-                c => px[c.min(image.color_channels() - 1)],
-            })
-            .collect();
-        return FloatImage::from_samples(image.width(), image.height(), 1, data);
-    }
-    let src = match (needs_colour, needs_alpha) {
-        (true, true) => image.to_rgba(),
-        (true, false) => image.to_channels(3),
-        (false, true) if !image.has_alpha() => image.to_rgba(),
-        _ => image.clone(),
-    };
-    let ch = src.channels();
-    let cc = src.color_channels();
-    let slot = |c: usize| if c == 3 { ch - 1 } else { c.min(cc - 1) };
-    let mut out = src.clone();
-    let mut next = 0usize;
-    for s in &steps {
-        let moves: Vec<(usize, usize)> = match *s {
-            Step::Swap(a, b) => vec![(a, b), (b, a)],
-            Step::Copy(a, b) => vec![(a, b)],
-            Step::Take(a) => {
-                next += 1;
-                vec![(a, next - 1)]
-            }
-            Step::Set(a, v) => {
-                let sa = slot(a);
-                out.samples_mut()
-                    .chunks_exact_mut(ch)
-                    .for_each(|px| px[sa] = v);
-                continue;
-            }
-        };
-        for (from, to) in moves {
-            let (sf, st) = (slot(from), slot(to));
-            for (o, i) in out
-                .samples_mut()
-                .chunks_exact_mut(ch)
-                .zip(src.samples().chunks_exact(ch))
-            {
-                o[st] = i[sf];
+            for step in part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let parsed = if let Some((a, b)) = step.split_once("<=>") {
+                    Step::Swap(channel(a)?, channel(b)?)
+                } else if let Some((a, b)) = step.split_once("=>") {
+                    Step::Copy(channel(a)?, channel(b)?)
+                } else if let Some((a, value)) = step.split_once('=') {
+                    let value = value.trim();
+                    let v = match value.strip_suffix('%') {
+                        Some(pc) => pc.trim().parse::<f32>().map(|p| p / 100.0),
+                        None => value.parse::<f32>(),
+                    }
+                    .map_err(|_| bad(&format!("bad value '{value}'")))?;
+                    Step::Set(channel(a)?, v)
+                } else {
+                    Step::Take(channel(step)?)
+                };
+                steps.push((parsed, reading));
             }
         }
+        if steps.is_empty() {
+            return Err(bad("a result without steps"));
+        }
+        // The layout that holds every channel named (layouts only grow).
+        let mut needs_alpha = first.has_alpha();
+        let mut needs_colour = first.color_channels() == 3;
+        let mut bare = 0usize;
+        for (s, _) in &steps {
+            let named: &[usize] = match s {
+                Step::Swap(a, b) | Step::Copy(a, b) => &[*a, *b],
+                Step::Set(a, _) => &[*a],
+                Step::Take(a) => {
+                    bare += 1;
+                    &[*a, bare - 1]
+                }
+            };
+            needs_alpha |= named.contains(&3);
+            needs_colour |= named.iter().any(|c| (1..3).contains(c));
+        }
+        if let [(Step::Take(a), from)] = steps.as_slice() {
+            // One bare name: that channel as grey (opaque when there is
+            // no alpha to take).
+            let image = &images[*from];
+            let ch = image.channels();
+            let data = image
+                .samples()
+                .chunks_exact(ch)
+                .map(|px| match *a {
+                    3 if image.has_alpha() => px[ch - 1],
+                    3 => 1.0,
+                    c => px[c.min(image.color_channels() - 1)],
+                })
+                .collect();
+            results.push(FloatImage::from_samples(
+                image.width(),
+                image.height(),
+                1,
+                data,
+            )?);
+            continue;
+        }
+        let widen = |image: &FloatImage| match (needs_colour, needs_alpha) {
+            (true, true) => image.to_rgba(),
+            (true, false) => image.to_channels(3),
+            (false, true) if !image.has_alpha() => image.to_rgba(),
+            (false, true) => image.clone(),
+            (false, false) => image.to_channels(1),
+        };
+        let base = widen(first);
+        let ch = base.channels();
+        let cc = base.color_channels();
+        let slot = |c: usize| if c == 3 { ch - 1 } else { c.min(cc - 1) };
+        // Each picture read, in the result's layout (widened once).
+        let mut sources: Vec<Option<FloatImage>> = vec![None; images.len()];
+        let mut out = base.clone();
+        let mut next = 0usize;
+        for &(s, from) in &steps {
+            let moves: Vec<(usize, usize)> = match s {
+                Step::Swap(a, b) => vec![(a, b), (b, a)],
+                Step::Copy(a, b) => vec![(a, b)],
+                Step::Take(a) => {
+                    next += 1;
+                    vec![(a, next - 1)]
+                }
+                Step::Set(a, v) => {
+                    let sa = slot(a);
+                    out.samples_mut()
+                        .chunks_exact_mut(ch)
+                        .for_each(|px| px[sa] = v);
+                    continue;
+                }
+            };
+            let src = sources[from].get_or_insert_with(|| {
+                if from == 0 {
+                    base.clone()
+                } else {
+                    widen(&images[from])
+                }
+            });
+            for (from, to) in moves {
+                let (sf, st) = (slot(from), slot(to));
+                for (o, i) in out
+                    .samples_mut()
+                    .chunks_exact_mut(ch)
+                    .zip(src.samples().chunks_exact(ch))
+                {
+                    o[st] = i[sf];
+                }
+            }
+        }
+        results.push(out);
     }
-    Ok(out)
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -528,5 +595,70 @@ mod poly_and_channel_fx_tests {
         assert!(channel_fx(&img, "mauve=>red").is_err());
         assert!(channel_fx(&img, "red=lots").is_err());
         assert_eq!(channel_fx(&img, "alpha").unwrap().samples(), &[1.0, 1.0]);
+    }
+
+    #[test]
+    fn several_results_and_further_pictures() {
+        let a = rgb(&[[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]);
+        let b = rgb(&[[0.7, 0.8, 0.9], [0.15, 0.25, 0.35]]);
+        let c = rgb(&[[0.05, 0.45, 0.95], [0.65, 0.75, 0.85]]);
+        let run = |pictures: &[&FloatImage], e: &str| -> Vec<Vec<f32>> {
+            let list: Vec<FloatImage> = pictures.iter().map(|p| (*p).clone()).collect();
+            channel_fx_list(&list, e)
+                .unwrap()
+                .iter()
+                .map(|p| p.samples().to_vec())
+                .collect()
+        };
+        // `;`: one result per part.
+        assert_eq!(
+            run(&[&a], "red; green; blue"),
+            [vec![0.1, 0.4], vec![0.2, 0.5], vec![0.3, 0.6]]
+        );
+        assert_eq!(
+            run(&[&a], "red<=>blue; green"),
+            [vec![0.3, 0.2, 0.1, 0.6, 0.5, 0.4], vec![0.2, 0.5]]
+        );
+        // `|`: the next picture is read.
+        assert_eq!(
+            run(&[&a, &b, &c], "red | green | blue"),
+            [vec![0.1, 0.8, 0.95, 0.4, 0.25, 0.85]]
+        );
+        assert_eq!(run(&[&a, &b], "| red"), [vec![0.7, 0.15]]);
+        assert_eq!(
+            run(&[&a, &b], "| red<=>blue"),
+            [vec![0.9, 0.2, 0.7, 0.35, 0.5, 0.15]]
+        );
+        assert_eq!(
+            run(&[&a, &b], "red=>green | blue=>red"),
+            [vec![0.9, 0.1, 0.3, 0.35, 0.4, 0.6]]
+        );
+        // Past the end of the list the last picture is read again.
+        assert_eq!(
+            run(&[&a, &b], "red | green | blue"),
+            [vec![0.1, 0.8, 0.9, 0.4, 0.25, 0.35]]
+        );
+        // The picture being read carries over to the next result.
+        assert_eq!(
+            run(&[&a, &b], "red | green ; blue"),
+            [vec![0.1, 0.8, 0.3, 0.4, 0.25, 0.6], vec![0.9, 0.35]]
+        );
+        // A second picture's channel as the first's alpha.
+        assert_eq!(
+            run(&[&a, &b], "| green=>alpha"),
+            [vec![0.1, 0.2, 0.3, 0.8, 0.4, 0.5, 0.6, 0.25]]
+        );
+        // The one-picture entry refuses several results.
+        assert!(channel_fx(&a, "red; green").is_err());
+        assert_eq!(channel_fx(&a, "green").unwrap().samples(), [0.2, 0.5]);
+        for bad in ["red;", "; red", "red | nosuch", ""] {
+            assert!(
+                channel_fx_list(std::slice::from_ref(&a), bad).is_err(),
+                "'{bad}' ran"
+            );
+        }
+        assert!(channel_fx_list(&[], "red").is_err());
+        let other = rgb(&[[0.0; 3]]);
+        assert!(channel_fx_list(&[a.clone(), other], "| red").is_err());
     }
 }

@@ -1079,6 +1079,17 @@ fn auto_threshold_levels_match_magick() {
     }
 }
 
+/// The `-delete` list that leaves picture `k` of `n` (an index that
+/// matches nothing when there is only one).
+fn keep_only(k: usize, n: usize) -> String {
+    let others: Vec<String> = (0..n).filter(|i| *i != k).map(|i| i.to_string()).collect();
+    if others.is_empty() {
+        "99".to_string()
+    } else {
+        others.join(",")
+    }
+}
+
 #[test]
 fn channel_fx_and_poly_match_magick() {
     use oxideav_image_filter::{channel_fx, poly};
@@ -1108,6 +1119,70 @@ fn channel_fx_and_poly_match_magick() {
             "channel-fx '{expr}': off by {}",
             worst(&got, &want)
         );
+    }
+    // The list forms: `;` gives several pictures, `|` reads the next.
+    let flip = {
+        let mut f = rose.clone();
+        for y in 0..46 {
+            for x in 0..70 {
+                f.pixel_mut(x, y).copy_from_slice(rose.pixel(x, 45 - y));
+            }
+        }
+        f
+    };
+    let negated = {
+        let mut n = rose.clone();
+        n.samples_mut().iter_mut().for_each(|v| *v = 1.0 - *v);
+        n
+    };
+    for (expr, sinks) in [
+        ("red; green; blue", vec!["gray:-"; 3]),
+        ("red<=>blue; green", vec!["rgb:-", "gray:-"]),
+        ("red; green=>blue", vec!["gray:-", "rgb:-"]),
+        ("red=>blue;green=>red", vec!["rgb:-", "rgb:-"]),
+        ("red | green | blue", vec!["rgb:-"]),
+        ("| red", vec!["gray:-"]),
+        ("| red<=>blue", vec!["rgb:-"]),
+        ("red | red=>blue", vec!["rgb:-"]),
+        ("red , green | blue", vec!["rgb:-"]),
+        ("red=>green | blue=>red", vec!["rgb:-"]),
+        ("| red=>alpha", vec!["rgba:-"]),
+        ("red | green ; blue", vec!["rgb:-", "gray:-"]),
+    ] {
+        let got = oxideav_image_filter::channel_fx_list(
+            &[rose.clone(), flip.clone(), negated.clone()],
+            expr,
+        )
+        .unwrap();
+        assert_eq!(got.len(), sinks.len(), "channel-fx '{expr}'");
+        for (k, (picture, sink)) in got.iter().zip(&sinks).enumerate() {
+            let want = magick(&[
+                "rose:",
+                "(",
+                "rose:",
+                "-flip",
+                ")",
+                "(",
+                "rose:",
+                "-negate",
+                ")",
+                "-channel-fx",
+                expr,
+                "-delete",
+                &keep_only(k, sinks.len()),
+                "-depth",
+                "8",
+                sink,
+            ])
+            .unwrap();
+            let got = codes(picture);
+            assert_eq!(got.len(), want.len(), "channel-fx '{expr}' picture {k}");
+            assert!(
+                worst(&got, &want) <= 1,
+                "channel-fx '{expr}' picture {k}: off by {}",
+                worst(&got, &want)
+            );
+        }
     }
     let want = magick(&[
         "rose:",

@@ -1021,7 +1021,9 @@ pub use sample::{Sample, Scale};
 pub use scharr::{Scharr, ScharrMagnitude};
 pub use selective_color::{BandAdjust, HueBand, SelectiveColor};
 pub use sepia::Sepia;
-pub use sequence::{SequenceOp, channel_fx, combine_channels, evaluate_sequence, poly, separate};
+pub use sequence::{
+    SequenceOp, channel_fx, channel_fx_list, combine_channels, evaluate_sequence, poly, separate,
+};
 pub use shade::Shade;
 pub use shadow_highlight::ShadowHighlight;
 pub use sharpen::Sharpen;

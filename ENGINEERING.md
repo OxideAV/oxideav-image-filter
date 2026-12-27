@@ -1424,7 +1424,7 @@ the best result, not at the validator's pixels.
 | `-evaluate-sequence` | `evaluate_sequence` | 15 operators, exact |
 | `-poly` | `poly` | exact |
 | `-combine`, `-separate` | `combine_channels`, `separate` | RGB(A) and grey + alpha; CMYK pictures go through the layout routes |
-| `-channel-fx` | `channel_fx` | exchange, copy, constant, bare channel lists; exact. Lacks the `|` and `;` forms that emit several pictures |
+| `-channel-fx` | `channel_fx`, `channel_fx_list` | exchange, copy, constant, bare channel lists; `;` for several result pictures and `\|` to read the next picture of a list (`red \| green \| blue` on three pictures); 18 expressions exact. Written with blanks round `\|`, as the validator needs them; its reading of an unspaced `a\|b` and of a `\|` straight after `;` is not reproduced |
 | `-liquid-rescale` | `LiquidRescale` (`liquid-rescale`) | own: forward-energy seam carving, both directions, `delta_x` 0 / 1, rigidity (the validator build lacks the delegate) |
 | `-compose` (70 operators) + placement | `Composite` | 65 operators within 45 dB of the validator on partial-alpha pictures (most identical), 5 defined here where the validator is degenerate; offset, gravity, tile, outside-overlay, channel mask; see *Two-input compositing* |
 
