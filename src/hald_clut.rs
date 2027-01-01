@@ -1,48 +1,99 @@
-//! Hald CLUT image-as-LUT colour grading (`-hald-clut`).
+//! Hald colour lookup tables. A level L table stores L² values per
+//! channel in an L³ by L³ image. Red changes fastest, followed by green
+//! and then blue. Source alpha and timing pass through unchanged.
 //!
-//! Two-input filter: `src` is the image to be colour-graded; `dst`
-//! is a Hald CLUT image (a 3-D RGB LUT laid out in 2-D). The standard
-//! Hald CLUT layout for level `L` is a square image `LxL × LxL` (so
-//! `L=8` ⇒ 64×64, `L=16` ⇒ 256×256, etc.) where the cube of `L³`
-//! distinct colours is unrolled by:
-//!
-//! ```text
-//! r ∈ [0, L²),  g ∈ [0, L²),  b implicit
-//! pixel(x = r, y = g) where the green and blue axes are split across
-//! row/column blocks of size L:
-//!
-//! cell_r = r % L,  cell_g = g % L,  cell_b = (r / L) + (g / L) * L
-//! ```
-//!
-//! For each input pixel `(R, G, B)` the filter:
-//!
-//! 1. Maps each channel to a continuous index in `[0, L)`:
-//!    `r = R * (L - 1) / 255`, etc. (kept as `f32`).
-//! 2. Trilinearly samples the cube at `(r, g, b)` to interpolate
-//!    between the 8 enclosing CLUT cells.
-//! 3. Uses the resulting RGB as the output. Alpha (RGBA) is preserved.
-//!
-//! Clean-room implementation derived from the published Hald CLUT
-//! layout convention (Strange Banana, 2003 — public-domain
-//! description).
-//!
-//! # CLUT shape
-//!
-//! The CLUT image must be `(L²) × (L²)` for some `L >= 2`. The filter
-//! infers `L` as `(round(cbrt(width × height))).round()` and verifies
-//! that `L² = width = height`. Mismatched shapes return
-//! `Error::invalid`.
-//!
-//! # Pixel formats
-//!
-//! - `src` and `dst` must be the same format.
-//! - `Rgb24` / `Rgba`: full effect; alpha is preserved on RGBA.
-//! - YUV / Gray8 return `Error::unsupported` (the cube is RGB-only).
+//! [`HaldTable`] accepts an independent source size. [`HaldClut`] also
+//! accepts the original same-size strip layout for compatibility.
 
 use crate::{TwoInputPixelFilter, VideoStreamParams};
 use oxideav_core::{Error, PixelFormat, VideoFrame, VideoPlane};
 
-/// Hald CLUT image-as-LUT colour grading filter.
+/// How to interpolate between entries of a [`HaldTable`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HaldInterpolation {
+    /// Read the closest lattice point.
+    Nearest,
+    /// Blend the eight corners of the enclosing cell.
+    #[default]
+    Trilinear,
+    /// Blend the four corners of the containing tetrahedron.
+    Tetrahedral,
+}
+
+/// Apply a standard Hald table on input 1 to a picture of any size on
+/// input 0. Both inputs use the same pixel format.
+///
+/// ```
+/// use oxideav_image_filter::{HaldTable, HaldInterpolation, TwoInputImageFilter};
+/// # fn example(picture: &oxideav_core::VideoFrame, table: &oxideav_core::VideoFrame,
+/// # params: oxideav_image_filter::VideoStreamParams) -> oxideav_core::Result<()> {
+/// // A level 8 table has 64 entries per channel and a 512×512 raster.
+/// let filter = HaldTable::new(8)?.with_interpolation(HaldInterpolation::Tetrahedral);
+/// let graded = filter.apply_two(picture, table, params)?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct HaldTable {
+    grid: Grid,
+    interpolation: HaldInterpolation,
+}
+
+impl HaldTable {
+    /// Select a standard Hald level of at least two.
+    pub fn new(level: u32) -> Result<Self, Error> {
+        let side = level.checked_pow(3).filter(|_| level >= 2).ok_or_else(|| {
+            Error::invalid("HaldTable: level must be at least 2 and its cube must fit u32")
+        })?;
+        Ok(Self {
+            grid: Grid {
+                side,
+                points: level * level,
+                rows_per_blue: level,
+            },
+            interpolation: HaldInterpolation::default(),
+        })
+    }
+
+    /// Infer the level from a square table and verify the exact cube.
+    pub fn from_size(width: u32, height: u32) -> Result<Self, Error> {
+        if width == height
+            && let Ok(table) = Self::new(f64::from(width).cbrt().round() as u32)
+            && table.grid.side == width
+        {
+            return Ok(table);
+        }
+        Err(Error::invalid(format!(
+            "HaldTable: expected a square with side L³ for L≥2, got {width}x{height}"
+        )))
+    }
+
+    /// Set the interpolation method. The default is trilinear.
+    pub fn with_interpolation(mut self, interpolation: HaldInterpolation) -> Self {
+        self.interpolation = interpolation;
+        self
+    }
+
+    pub(crate) fn legacy(side: u32) -> Result<Self, Error> {
+        let points = side.isqrt();
+        if points < 2 || points * points != side {
+            return Err(Error::invalid(
+                "HaldClut: expected an L² by L² strip table, L≥2",
+            ));
+        }
+        Ok(Self {
+            grid: Grid {
+                side,
+                points,
+                rows_per_blue: 0,
+            },
+            interpolation: HaldInterpolation::default(),
+        })
+    }
+}
+
+/// Same-size colour grading. For a table smaller or larger than the
+/// source, construct a [`HaldTable`] instead.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HaldClut;
 
@@ -53,208 +104,189 @@ impl HaldClut {
     }
 }
 
-fn infer_level(w: u32, h: u32) -> Option<u32> {
-    if w != h {
-        return None;
-    }
-    // L² = w. L = round(sqrt(w)). Verify L² = w.
-    let l = (w as f64).sqrt().round() as u32;
-    if l == 0 {
-        return None;
-    }
-    if l * l != w {
-        return None;
-    }
-    if l < 2 {
-        return None;
-    }
-    Some(l)
+#[derive(Clone, Copy, Debug)]
+struct Grid {
+    side: u32,
+    points: u32,
+    // A legacy strip stores all blue slices next to one another.
+    rows_per_blue: u32,
 }
 
-fn fetch(plane: &VideoPlane, x: u32, y: u32, bpp: usize) -> [u8; 4] {
-    let base = (y as usize) * plane.stride + (x as usize) * bpp;
-    match bpp {
-        3 => [
-            plane.data[base],
-            plane.data[base + 1],
-            plane.data[base + 2],
-            255,
-        ],
-        4 => [
-            plane.data[base],
-            plane.data[base + 1],
-            plane.data[base + 2],
-            plane.data[base + 3],
-        ],
-        _ => unreachable!(),
-    }
-}
-
-/// Sample the Hald CLUT at integer cube coordinates `(cr, cg, cb)`
-/// for cube level `L`. The Hald layout puts:
-///   `x = cr + (cb % L) * L`
-///   `y = cg + (cb / L) * L`
-fn sample_cube(plane: &VideoPlane, l: u32, bpp: usize, cr: u32, cg: u32, cb: u32) -> [u8; 4] {
-    let cr = cr.min(l - 1);
-    let cg = cg.min(l - 1);
-    let cb = cb.min(l - 1);
-    let x = cr + (cb % l) * l;
-    let y = cg + (cb / l) * l;
-    fetch(plane, x, y, bpp)
-}
-
-/// The float path: the same trilinear lookup in binary32 — the source
-/// colour, clamped to `[0, 1]` and scaled by `L − 1`, addresses the
-/// cube; the eight surrounding lattice colours are blended; nothing is
-/// rounded to 8 bits. Alpha is the source's.
-fn hald_float(
-    src: &VideoFrame,
-    dst: &VideoFrame,
-    params: VideoStreamParams,
-) -> Result<VideoFrame, Error> {
-    use crate::deep::FloatImage;
-    let l = infer_level(params.width, params.height).ok_or_else(|| {
-        Error::invalid(format!(
-            "oxideav-image-filter: HaldClut: dst must be a square Hald CLUT image \
-             of size L²×L² for some L≥2; got {}×{}",
-            params.width, params.height
-        ))
-    })?;
-    let mut img = FloatImage::from_frame(src, params)?;
-    let cube = FloatImage::from_frame(dst, params)?;
-    if img.color_channels() != 3 {
-        return Err(Error::unsupported(
-            "oxideav-image-filter: HaldClut requires an RGB(A) layout",
-        ));
-    }
-    let lf = (l - 1) as f32;
-    let at = |r: u32, g: u32, b: u32| -> [f32; 3] {
-        let (r, g, b) = (r.min(l - 1), g.min(l - 1), b.min(l - 1));
-        let p = cube.pixel(r + (b % l) * l, g + (b / l) * l);
-        [p[0], p[1], p[2]]
-    };
-    img.map_pixels_in_place(|px| {
-        let coord = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) } * lf;
-        let (r, g, b) = (coord(px[0]), coord(px[1]), coord(px[2]));
-        let (r0, g0, b0) = (r.floor() as u32, g.floor() as u32, b.floor() as u32);
-        let (dr, dg, db) = (r - r0 as f32, g - g0 as f32, b - b0 as f32);
-        let corner = |i: u32| at(r0 + (i & 1), g0 + ((i >> 1) & 1), b0 + (i >> 2));
-        let c: [[f32; 3]; 8] = std::array::from_fn(|i| corner(i as u32));
-        for ch in 0..3 {
-            let lerp = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
-            let c00 = lerp(c[0][ch], c[1][ch], dr);
-            let c10 = lerp(c[2][ch], c[3][ch], dr);
-            let c01 = lerp(c[4][ch], c[5][ch], dr);
-            let c11 = lerp(c[6][ch], c[7][ch], dr);
-            let c0 = c00 * (1.0 - dg) + c10 * dg;
-            let c1 = c01 * (1.0 - dg) + c11 * dg;
-            px[ch] = c0 * (1.0 - db) + c1 * db;
+impl Grid {
+    #[inline]
+    fn xy(self, [r, g, b]: [u32; 3]) -> (u32, u32) {
+        let l = self.rows_per_blue;
+        if l == 0 {
+            (r + b * self.points, g)
+        } else {
+            // Split the green index at a row boundary. Each blue
+            // slice occupies exactly L complete rows.
+            (r + (g % l) * self.points, g / l + b * l)
         }
-    });
-    Ok(img.into_frame(src.pts))
+    }
+
+    fn scale(self, v: f32) -> f32 {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(0., 1.) * (self.points - 1) as f32
+        }
+    }
 }
 
-impl TwoInputPixelFilter for HaldClut {
-    fn accepted_formats(&self) -> &'static [oxideav_core::PixelFormat] {
+type Colour = [f32; 3];
+
+#[inline]
+fn mix(a: Colour, b: Colour, t: f32) -> Colour {
+    std::array::from_fn(|i| a[i] * (1. - t) + b[i] * t)
+}
+
+impl HaldTable {
+    #[inline]
+    fn sample(self, coord: Colour, fetch: impl Fn(u32, u32) -> Colour) -> Colour {
+        let at = |index| {
+            let (x, y) = self.grid.xy(index);
+            fetch(x, y)
+        };
+        if self.interpolation == HaldInterpolation::Nearest {
+            return at(coord.map(|v| v.round() as u32));
+        }
+        let low = coord.map(|v| v as u32);
+        let high = low.map(|v| (v + 1).min(self.grid.points - 1));
+        let frac: Colour = std::array::from_fn(|i| coord[i] - low[i] as f32);
+        if self.interpolation == HaldInterpolation::Tetrahedral {
+            // Sort the fractional coordinates. The enclosing simplex
+            // walks from the low vertex to the high one in this order.
+            let mut axes = [0, 1, 2];
+            for (i, j) in [(0, 1), (1, 2), (0, 1)] {
+                if frac[axes[i]] < frac[axes[j]] {
+                    axes.swap(i, j);
+                }
+            }
+            let [a, b, c] = axes;
+            let mut next = low;
+            next[a] = high[a];
+            let p1 = at(next);
+            next[b] = high[b];
+            let (p0, p2, p3) = (at(low), at(next), at(high));
+            return std::array::from_fn(|i| {
+                p0[i] * (1. - frac[a])
+                    + p1[i] * (frac[a] - frac[b])
+                    + p2[i] * (frac[b] - frac[c])
+                    + p3[i] * frac[c]
+            });
+        }
+        let row = |g, b| mix(at([low[0], g, b]), at([high[0], g, b]), frac[0]);
+        let slice = |b| mix(row(low[1], b), row(high[1], b), frac[1]);
+        mix(slice(low[2]), slice(high[2]), frac[2])
+    }
+
+    fn apply_float(
+        self,
+        src: &VideoFrame,
+        dst: &VideoFrame,
+        params: VideoStreamParams,
+    ) -> Result<VideoFrame, Error> {
+        use crate::deep::FloatImage;
+        let mut img = FloatImage::from_frame(src, params)?;
+        let cube = FloatImage::from_frame(dst, self.dst_params(params))?;
+        let fetch = |x, y| {
+            let p = cube.pixel(x, y);
+            [p[0], p[1], p[2]]
+        };
+        img.map_pixels_in_place(|px| {
+            let colour = self.sample([px[0], px[1], px[2]].map(|v| self.grid.scale(v)), fetch);
+            px[..3].copy_from_slice(&colour);
+        });
+        Ok(img.into_frame(src.pts))
+    }
+
+    fn apply_bytes<const C: usize>(
+        self,
+        src: &VideoFrame,
+        dst: &VideoFrame,
+        params: VideoStreamParams,
+    ) -> VideoFrame {
+        let stride = params.width as usize * C;
+        let input = &src.planes[0];
+        let table = &dst.planes[0];
+        let mut data = vec![0; stride * params.height as usize];
+        let lut: [_; 256] =
+            std::array::from_fn(|v| v as f32 * (self.grid.points - 1) as f32 / 255.);
+        let fetch = |x: u32, y: u32| {
+            let index = y as usize * table.stride + x as usize * C;
+            let pixel = &table.data[index..index + 3];
+            [pixel[0], pixel[1], pixel[2]].map(f32::from)
+        };
+        crate::exec::par_rows(&mut data, stride, |y, row| {
+            let base = y * input.stride;
+            let source = &input.data[base..base + stride];
+            for (p, q) in source
+                .as_chunks::<C>()
+                .0
+                .iter()
+                .zip(row.as_chunks_mut::<C>().0)
+            {
+                let colour = self.sample([p[0], p[1], p[2]].map(|v| lut[v as usize]), fetch);
+                q[..3].copy_from_slice(&colour.map(|v| v.round() as u8));
+                if C == 4 {
+                    q[3] = p[3];
+                }
+            }
+        });
+        VideoFrame {
+            pts: src.pts,
+            planes: vec![VideoPlane { stride, data }],
+        }
+    }
+}
+
+impl TwoInputPixelFilter for HaldTable {
+    fn accepted_formats(&self) -> &'static [PixelFormat] {
         crate::layout::PACKED_RGB_DEEP
     }
-
+    fn dst_params(&self, params: VideoStreamParams) -> VideoStreamParams {
+        VideoStreamParams {
+            width: self.grid.side,
+            height: self.grid.side,
+            ..params
+        }
+    }
     fn apply_two_pixels(
         &self,
         src: &VideoFrame,
         dst: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
-        if crate::deep::is_float(params.format) {
-            return hald_float(src, dst, params);
+        match params.format {
+            PixelFormat::Rgb24 => Ok(self.apply_bytes::<3>(src, dst, params)),
+            PixelFormat::Rgba => Ok(self.apply_bytes::<4>(src, dst, params)),
+            PixelFormat::RgbF32Le | PixelFormat::RgbaF32Le => self.apply_float(src, dst, params),
+            _ => Err(Error::unsupported("HaldTable requires packed RGB or RGBA")),
         }
-        let (bpp, has_alpha) = match params.format {
-            PixelFormat::Rgb24 => (3usize, false),
-            PixelFormat::Rgba => (4usize, true),
-            other => {
-                return Err(Error::unsupported(format!(
-                    "oxideav-image-filter: HaldClut requires Rgb24/Rgba, got {other:?}"
-                )));
-            }
-        };
-        let l = infer_level(params.width, params.height).ok_or_else(|| {
-            Error::invalid(format!(
-                "oxideav-image-filter: HaldClut: dst must be a square Hald CLUT image \
-                 of size L²×L² for some L≥2; got {}×{}",
-                params.width, params.height
-            ))
-        })?;
-
-        let w = params.width as usize;
-        let h = params.height as usize;
-        let row_bytes = w * bpp;
-        let src_plane = &src.planes[0];
-        let dst_plane = &dst.planes[0];
-        let mut out = vec![0u8; row_bytes * h];
-
-        let lf = (l - 1) as f32;
-
-        for y in 0..h {
-            let src_row = &src_plane.data[y * src_plane.stride..y * src_plane.stride + row_bytes];
-            let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
-            for x in 0..w {
-                let base = x * bpp;
-                let r = src_row[base] as f32 * lf / 255.0;
-                let g = src_row[base + 1] as f32 * lf / 255.0;
-                let b = src_row[base + 2] as f32 * lf / 255.0;
-
-                let r0 = r.floor() as u32;
-                let g0 = g.floor() as u32;
-                let b0 = b.floor() as u32;
-                let r1 = (r0 + 1).min(l - 1);
-                let g1 = (g0 + 1).min(l - 1);
-                let b1 = (b0 + 1).min(l - 1);
-                let dr = r - r0 as f32;
-                let dg = g - g0 as f32;
-                let db = b - b0 as f32;
-
-                // Eight corners of the unit cube around (r, g, b).
-                let c000 = sample_cube(dst_plane, l, bpp, r0, g0, b0);
-                let c100 = sample_cube(dst_plane, l, bpp, r1, g0, b0);
-                let c010 = sample_cube(dst_plane, l, bpp, r0, g1, b0);
-                let c110 = sample_cube(dst_plane, l, bpp, r1, g1, b0);
-                let c001 = sample_cube(dst_plane, l, bpp, r0, g0, b1);
-                let c101 = sample_cube(dst_plane, l, bpp, r1, g0, b1);
-                let c011 = sample_cube(dst_plane, l, bpp, r0, g1, b1);
-                let c111 = sample_cube(dst_plane, l, bpp, r1, g1, b1);
-
-                // Trilinear interpolation per channel.
-                let lerp =
-                    |a: u8, b: u8, t: f32| (a as f32 * (1.0 - t) + b as f32 * t).clamp(0.0, 255.0);
-                let mut out_rgb = [0f32; 3];
-                for ch in 0..3 {
-                    let c00 = lerp(c000[ch], c100[ch], dr);
-                    let c01 = lerp(c001[ch], c101[ch], dr);
-                    let c10 = lerp(c010[ch], c110[ch], dr);
-                    let c11 = lerp(c011[ch], c111[ch], dr);
-                    let c0 = c00 * (1.0 - dg) + c10 * dg;
-                    let c1 = c01 * (1.0 - dg) + c11 * dg;
-                    out_rgb[ch] = c0 * (1.0 - db) + c1 * db;
-                }
-                dst_row[base] = out_rgb[0].round().clamp(0.0, 255.0) as u8;
-                dst_row[base + 1] = out_rgb[1].round().clamp(0.0, 255.0) as u8;
-                dst_row[base + 2] = out_rgb[2].round().clamp(0.0, 255.0) as u8;
-                if has_alpha {
-                    dst_row[base + 3] = src_row[base + 3];
-                }
-            }
-        }
-
-        Ok(VideoFrame {
-            pts: src.pts,
-            planes: vec![VideoPlane {
-                stride: row_bytes,
-                data: out,
-            }],
-        })
     }
 }
 
+impl TwoInputPixelFilter for HaldClut {
+    fn accepted_formats(&self) -> &'static [PixelFormat] {
+        crate::layout::PACKED_RGB_DEEP
+    }
+    fn apply_two_pixels(
+        &self,
+        src: &VideoFrame,
+        dst: &VideoFrame,
+        params: VideoStreamParams,
+    ) -> Result<VideoFrame, Error> {
+        if params.width != params.height {
+            return Err(Error::invalid("HaldClut: table must be square"));
+        }
+        // Preserve the old same-size strip API, including ambiguous sizes
+        // like 64. HaldTable always selects the standard layout.
+        let filter = HaldTable::legacy(params.width)
+            .or_else(|_| HaldTable::from_size(params.width, params.height))?;
+        filter.apply_two_pixels(src, dst, params)
+    }
+}
 /// Build an identity Hald CLUT image of level `L` in `Rgb24` /
 /// `Rgba`. Exposed for tests + downstream identity-pipeline scaffolding.
 // Internal test-support LUT builder, not part of the stable filter API.

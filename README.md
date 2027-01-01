@@ -327,6 +327,23 @@ sample directly.
 | `Stereo (two-input)` | yes | yes | yes |  |
 | `Watermark (two-input)` | yes | yes | yes |  |
 
+## Hald colour tables
+
+Use `HaldTable::new(8)?` to grade a picture with a 512 × 512 Hald table.
+The source can have any dimensions. Both frames share a pixel format,
+and the output keeps the source alpha and timestamp. Level L stores
+L² samples per channel in an L³ × L³ square, red varying fastest.
+
+The `hald-clut` filter infers the level from its second input. It
+accepts `interpolation` values `trilinear` (default), `nearest` and
+`tetrahedral`. With `repeat: true`, send the table once before the
+first picture. The filter keeps it until replacement or reset.
+
+For the older L² × L² strip layout, use `layout: "legacy"` or the
+same-size `HaldClut` API. The registry prefers standard Hald when a
+side like 64 fits both layouts. The original `HaldClut` API keeps
+the strip interpretation in this case.
+
 ## Thread budget
 
 Filters are serial unless the caller grants a budget:

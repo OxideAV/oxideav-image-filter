@@ -16,7 +16,7 @@ use crate::{
     ImageFilter, Planes, TwoInputImageFilter, VideoStreamParams,
     clut::Clut,
     composite::{Composite, CompositeOp},
-    hald_clut::HaldClut,
+    hald_clut::{HaldClut, HaldInterpolation, HaldTable},
 };
 
 /// Install every image-filter factory into the runtime context's
@@ -635,6 +635,8 @@ struct TwoInputImageFilterAdapter {
     params: VideoStreamParams,
     pending_src: Option<oxideav_core::VideoFrame>,
     pending_dst: Option<oxideav_core::VideoFrame>,
+    // An explicitly held Hald table can grade successive source frames.
+    repeat_dst: bool,
 }
 
 impl TwoInputImageFilterAdapter {
@@ -677,6 +679,7 @@ impl TwoInputImageFilterAdapter {
             params,
             pending_src: None,
             pending_dst: None,
+            repeat_dst: false,
         }
     }
 }
@@ -729,6 +732,9 @@ impl StreamFilter for TwoInputImageFilterAdapter {
             let src = self.pending_src.take().unwrap();
             let dst = self.pending_dst.take().unwrap();
             let out = self.inner.apply_two(&src, &dst, self.params)?;
+            if self.repeat_dst {
+                self.pending_dst = Some(dst);
+            }
             ctx.emit(0, Frame::Video(out))?;
         }
         Ok(())
@@ -3673,9 +3679,30 @@ fn make_clut(_params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilte
     )))
 }
 
-fn make_hald_clut(_params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilter>> {
+fn make_hald_clut(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilter>> {
     let (src_port, dst_port) = two_video_in_ports(inputs);
-    if let (
+    let interpolation = match params.get("interpolation").map(Value::as_str) {
+        None | Some(Some("trilinear")) => HaldInterpolation::Trilinear,
+        Some(Some("nearest")) => HaldInterpolation::Nearest,
+        Some(Some("tetrahedral")) => HaldInterpolation::Tetrahedral,
+        _ => {
+            return Err(Error::invalid(
+                "hald-clut: interpolation must be nearest, trilinear or tetrahedral",
+            ));
+        }
+    };
+    let layout = match params.get("layout").map(Value::as_str) {
+        None => None,
+        Some(Some("hald")) => Some(true),
+        Some(Some("legacy")) => Some(false),
+        _ => return Err(Error::invalid("hald-clut: layout must be hald or legacy")),
+    };
+    let repeat = match params.get("repeat") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        _ => return Err(Error::invalid("hald-clut: repeat must be boolean")),
+    };
+    let (
         PortParams::Video {
             format: sf,
             width: sw,
@@ -3689,23 +3716,38 @@ fn make_hald_clut(_params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn Stream
             ..
         },
     ) = (&src_port.params, &dst_port.params)
-        && (sf != df || sw != dw || sh != dh)
-    {
-        return Err(Error::invalid(format!(
-            "job: filter 'hald-clut': src and dst ports must agree on \
-                 (format, width, height); got src=({sf:?}, {sw}x{sh}) dst=({df:?}, {dw}x{dh})"
-        )));
+    else {
+        return Err(Error::invalid("hald-clut: expected two video ports"));
+    };
+    if sf != df || dw != dh {
+        return Err(Error::invalid(
+            "hald-clut: use the same pixel format and a square lookup table",
+        ));
     }
+    let inner: Box<dyn TwoInputImageFilter> = if *dw == 0 {
+        // Registry discovery without concrete port dimensions.
+        Box::new(HaldClut::new())
+    } else {
+        let table = match layout {
+            Some(false) => HaldTable::legacy(*dw)?,
+            Some(true) => HaldTable::from_size(*dw, *dh)?,
+            None => HaldTable::from_size(*dw, *dh).or_else(|e| {
+                if sw == dw && sh == dh {
+                    HaldTable::legacy(*dw)
+                } else {
+                    Err(e)
+                }
+            })?,
+        };
+        Box::new(table.with_interpolation(interpolation))
+    };
     let out_port = PortSpec {
         name: "video".to_string(),
         ..src_port.clone()
     };
-    Ok(Box::new(TwoInputImageFilterAdapter::new(
-        Box::new(HaldClut::new()),
-        src_port,
-        dst_port,
-        out_port,
-    )))
+    let mut adapter = TwoInputImageFilterAdapter::new(inner, src_port, dst_port, out_port);
+    adapter.repeat_dst = repeat;
+    Ok(Box::new(adapter))
 }
 
 // --- r14 factories ---
@@ -11003,14 +11045,77 @@ mod tests {
     }
 
     #[test]
-    fn hald_clut_factory_requires_matching_shape() {
+    fn hald_clut_factory_rejects_non_cube_table_side() {
         let c = ctx();
         let inputs = [
             PortSpec::video("src", 8, 8, PixelFormat::Rgb24, TimeBase::new(1, 30)),
             PortSpec::video("dst", 9, 9, PixelFormat::Rgb24, TimeBase::new(1, 30)),
         ];
         let bad = c.filters.make("hald-clut", &json!({}), &inputs);
-        assert!(bad.is_err(), "hald-clut should reject mismatched shapes");
+        assert!(
+            bad.is_err(),
+            "hald-clut should reject a 9×9 table for an 8×8 source"
+        );
+    }
+
+    #[test]
+    fn hald_clut_can_hold_replace_and_reset_a_smaller_or_larger_table() {
+        let c = ctx();
+        let inputs = [
+            PortSpec::video("src", 1, 1, PixelFormat::Rgba, TimeBase::new(1, 30)),
+            PortSpec::video("dst", 8, 8, PixelFormat::Rgba, TimeBase::new(1, 1)),
+        ];
+        let mut f = c
+            .filters
+            .make(
+                "hald-clut",
+                &json!({"repeat":true, "interpolation":"tetrahedral"}),
+                &inputs,
+            )
+            .unwrap();
+        assert!(matches!(
+            f.output_ports()[0].params,
+            PortParams::Video {
+                width: 1,
+                height: 1,
+                ..
+            }
+        ));
+        let mut sink = CollectCtx { out: Vec::new() };
+        let picture = Frame::Video(rgba_1x1([190, 30, 20, 42]));
+        let table = |value| {
+            Frame::Video(VideoFrame {
+                pts: None,
+                planes: vec![VideoPlane {
+                    stride: 32,
+                    data: vec![value; 256],
+                }],
+            })
+        };
+        f.push(&mut sink, 1, &table(10)).unwrap();
+        f.push(&mut sink, 0, &picture).unwrap();
+        f.push(&mut sink, 0, &picture).unwrap();
+        f.push(&mut sink, 1, &table(80)).unwrap();
+        f.push(&mut sink, 0, &picture).unwrap();
+        f.reset().unwrap();
+        f.push(&mut sink, 0, &picture).unwrap();
+        assert_eq!(sink.out.len(), 3);
+        f.push(&mut sink, 1, &table(31)).unwrap();
+        assert_eq!(sink.out.len(), 4);
+        for ((_, frame), v) in sink.out.iter().zip([10, 10, 80, 31]) {
+            let Frame::Video(image) = frame else {
+                panic!("expected video")
+            };
+            assert_eq!(image.planes[0].data, [v, v, v, 42]);
+        }
+        for bad in [
+            json!({"interpolation":true}),
+            json!({"interpolation":"invalid"}),
+            json!({"repeat":2}),
+            json!({"layout":"legacy"}),
+        ] {
+            assert!(c.filters.make("hald-clut", &bad, &inputs).is_err());
+        }
     }
 
     #[test]

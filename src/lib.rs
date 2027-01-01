@@ -94,9 +94,8 @@
 //!   channel (LUT-based; YUV only touches luma).
 //! - [`Grayscale`] — desaturate RGB/RGBA with
 //!   Rec. 601 luma weights; optional Gray8 collapse.
-//! - [`HaldClut`] — Hald CLUT image-as-LUT
-//!   colour grading (two-input). `dst` is a `(L²)×(L²)` Hald cube;
-//!   trilinear sampling per pixel. RGB / RGBA only. documented CLI: `-hald-clut`.
+//! - [`HaldTable`] grades pictures of any size with a standard Hald colour
+//!   lookup table. [`HaldClut`] supports the original same-size strip layout.
 //! - [`Implode`] — radial pinch / explode (documented CLI
 //!   `-implode N`); bilinear-resampled inverse mapping inside the
 //!   inscribed circle.
@@ -956,7 +955,7 @@ pub use gradient_radial::GradientRadial;
 pub use gravity_translate::{Gravity, GravityTranslate};
 pub use grayscale::Grayscale;
 pub use hable::Hable;
-pub use hald_clut::HaldClut;
+pub use hald_clut::{HaldClut, HaldInterpolation, HaldTable};
 pub use halftone::Halftone;
 pub use heatmap::{Heatmap, HeatmapRamp};
 pub use hough_circles::HoughCircles;
