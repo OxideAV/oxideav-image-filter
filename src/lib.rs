@@ -783,6 +783,7 @@ pub mod layout;
 pub mod level;
 pub mod linear_stretch;
 pub mod liquid_rescale;
+mod local_stats;
 pub mod max_rgb;
 pub mod measure;
 pub mod modulate;

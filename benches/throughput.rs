@@ -17,8 +17,9 @@ use std::time::Instant;
 
 use oxideav_core::{ExecutionContext, PixelFormat, VideoFrame, VideoPlane};
 use oxideav_image_filter::{
-    AdaptiveBlur, ChannelDither, Clahe, Deskew, DitherMethod, Fx, KernelMorphMethod,
-    KernelMorphology, MeanShift, MorphKernel, PaletteQuantize, SelectiveBlur, WaveletDenoise,
+    AdaptiveBlur, AdaptiveThreshold, ChannelDither, Clahe, Deskew, DitherMethod, Fx,
+    KernelMorphMethod, KernelMorphology, MeanShift, MorphKernel, Niblack, PaletteQuantize,
+    SelectiveBlur, WaveletDenoise,
 };
 use oxideav_image_filter::{
     Blur, ColorMatrix, Composite, CompositeOp, DiffusionKernel, DistortImage, DistortMethod,
@@ -257,6 +258,11 @@ fn main() {
         ("clahe 8x8", Box::new(Clahe::default())),
         ("selective-blur s2", Box::new(SelectiveBlur::new(2.0, 0.1))),
         ("wavelet-denoise", Box::new(WaveletDenoise::new(0.02, 0.5))),
+        (
+            "adaptive-threshold r7",
+            Box::new(AdaptiveThreshold::new(7, 0)),
+        ),
+        ("niblack r7", Box::new(Niblack::new())),
         ("adaptive-blur s2", Box::new(AdaptiveBlur::new(2.0))),
         (
             "mean-shift 5x5",

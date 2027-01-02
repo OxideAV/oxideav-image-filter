@@ -43,31 +43,15 @@
 //!   σ²(x, y) = (1 / W²) · Σ I(u, v)² − μ(x, y)²
 //! ```
 //!
-//! Each summed quantity (`Σ I` and `Σ I²`) is gathered by a single
-//! separable box-sum pass: a 1-D horizontal sliding sum over each row,
-//! then a 1-D vertical sliding sum over the row-sum buffer. Border
-//! samples clamp to the nearest in-bounds pixel so the output keeps the
-//! input dimensions. The whole filter is `O(W·H)` regardless of
-//! `radius`, the same cost class as the existing
-//! [`AdaptiveThreshold`](crate::AdaptiveThreshold).
-//!
-//! Numerical precision is `i64` on the running sums (a 33×33 window
-//! over a `u8 = 255` image saturates a `u32` accumulator before any
-//! cancellation, but stays well inside an `i64`); the final variance
-//! is converted to `f32` for the `sqrt`. We clamp the raw
-//! `E(X²) - μ²` to `0` before the square root to absorb the tiny
-//! floating-point negatives that show up on near-constant patches when
-//! cancellation eats every significant digit (textbook fix; otherwise
-//! we'd ship a `NaN` σ on flat input).
+//! Both sums use the same rolling columns and the same horizontal
+//! window. This takes one pair of accumulators per column and linear
+//! time in the pixel count, including for windows larger than the image.
+//! The sums use `f64`. Clamp negative variance from roundoff to zero.
 //!
 //! ## Output
 //!
-//! Always single-plane `Gray8` of the input dimensions. The input is
-//! collapsed to a luma plane first (Gray8 / YUV use the Y plane
-//! directly; RGB / RGBA use the `(R + 2G + B) / 4` quick luma that the
-//! rest of the edge family in this crate also shares via the
-//! `laplacian::build_luma_plane` helper). Other pixel formats return
-//! [`Error::unsupported`].
+//! The mask is `Gray8` for byte samples or `GrayF32Le` for float samples.
+//! Take Y directly for planar YUV and use `(R + 2G + B) / 4` for RGB.
 //!
 //! ## Clean-room reference
 //!
@@ -184,53 +168,6 @@ impl Niblack {
     }
 }
 
-/// Box-sum of an arbitrary `i64` source plane over a
-/// `(2·radius + 1)²` square window with edge-clamped borders. Two
-/// separable passes; cost `O(W·H)` regardless of `radius`.
-fn box_sum_i64(src: &[i64], w: usize, h: usize, radius: usize) -> Vec<i64> {
-    let mut out = vec![0i64; w * h];
-    if radius == 0 {
-        out.copy_from_slice(src);
-        return out;
-    }
-    // Horizontal pass: sum across each row into a row-sum buffer.
-    let mut horiz = vec![0i64; w * h];
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let mut sum: i64 = 0;
-        // Seed window: [0 .. min(radius, w-1)] from the source plus
-        // `radius` extra copies of `row[0]` to fill the left clamp.
-        for &v in row.iter().take(radius.min(w - 1) + 1) {
-            sum += v;
-        }
-        sum += row[0] * (radius as i64);
-        for x in 0..w {
-            horiz[y * w + x] = sum;
-            // Slide one step right: add the sample entering on the
-            // right (clamped to `w - 1`), drop the sample leaving on
-            // the left (clamped to `0`).
-            let add_x = (x + radius + 1).min(w - 1);
-            let drop_x = x.saturating_sub(radius);
-            sum = sum + row[add_x] - row[drop_x];
-        }
-    }
-    // Vertical pass: sum each column over `horiz`.
-    for x in 0..w {
-        let mut sum: i64 = 0;
-        for y in 0..=radius.min(h - 1) {
-            sum += horiz[y * w + x];
-        }
-        sum += horiz[x] * (radius as i64);
-        for y in 0..h {
-            out[y * w + x] = sum;
-            let add_y = (y + radius + 1).min(h - 1);
-            let drop_y = y.saturating_sub(radius);
-            sum = sum + horiz[add_y * w + x] - horiz[drop_y * w + x];
-        }
-    }
-    out
-}
-
 impl PixelFilter for Niblack {
     fn accepted_formats(&self) -> &'static [oxideav_core::PixelFormat] {
         crate::layout::CLASSIC_DEEP
@@ -250,94 +187,74 @@ impl PixelFilter for Niblack {
         input: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
-        if crate::deep::is_float(params.format) {
-            if !self.k.is_finite() {
-                return Err(Error::invalid("Niblack: k must be finite".to_string()));
-            }
-            let (radius, k, invert) = (self.radius as usize, self.k, self.invert);
-            return crate::deep::run(input, params, |img| {
-                // Luma with the 8-bit path's (1, 2, 1) / 4 weights.
-                let ch = img.channels();
-                let cc = img.color_channels();
-                let luma: Vec<f32> = img
-                    .samples()
-                    .chunks_exact(ch)
-                    .map(|px| {
-                        if cc >= 3 {
-                            (px[0] + 2.0 * px[1] + px[2]) / 4.0
-                        } else {
-                            px[0]
-                        }
-                    })
-                    .collect();
-                let grey =
-                    crate::deep::FloatImage::from_samples(img.width(), img.height(), 1, luma)?;
-                let n = ((2 * radius + 1) * (2 * radius + 1)) as f32;
-                let thresh = crate::deep::neighbourhood(&grey, radius, radius, |w| {
-                    let mean = w.iter().sum::<f32>() / n;
-                    let var = (w.iter().map(|v| v * v).sum::<f32>() / n - mean * mean).max(0.0);
-                    mean + k * var.sqrt()
-                });
-                let data = grey
-                    .samples()
-                    .iter()
-                    .zip(thresh.samples())
-                    .map(|(&s, &t)| if (s >= t) ^ invert { 1.0 } else { 0.0 })
-                    .collect();
-                crate::deep::FloatImage::from_samples(grey.width(), grey.height(), 1, data)
-            });
-        }
-        if !is_supported_format(params.format) {
-            return Err(Error::unsupported(format!(
-                "Niblack: pixel format {:?} is not supported",
-                params.format
-            )));
-        }
-        let w = params.width as usize;
-        let h = params.height as usize;
-        if w == 0 || h == 0 {
-            return Err(Error::invalid(
-                "Niblack: positive width and height are required".to_string(),
-            ));
-        }
         if !self.k.is_finite() {
-            return Err(Error::invalid("Niblack: k must be finite".to_string()));
+            return Err(Error::invalid("Niblack: k must be finite"));
         }
-        let luma = build_luma_plane(input, params)?;
-        // Convert luma to i64 planes for the two box-sums.
-        let mut sum_in: Vec<i64> = Vec::with_capacity(w * h);
-        let mut sq_in: Vec<i64> = Vec::with_capacity(w * h);
-        for &v in luma.iter() {
-            sum_in.push(v as i64);
-            sq_in.push((v as i64) * (v as i64));
-        }
-        let r = self.radius as usize;
-        let sum_box = box_sum_i64(&sum_in, w, h, r);
-        let sq_box = box_sum_i64(&sq_in, w, h, r);
-        let win = (2 * r + 1) as i64;
-        let area = (win * win) as f32;
-        let mut out = vec![0u8; w * h];
-        for i in 0..w * h {
-            let mean = sum_box[i] as f32 / area;
-            // E(X²) − E(X)². Negatives come from floating-point
-            // cancellation on near-constant patches; clamp to zero.
-            let var = (sq_box[i] as f32 / area) - mean * mean;
-            let var = var.max(0.0);
-            let sigma = var.sqrt();
-            let t = mean + self.k * sigma;
-            let s = luma[i] as f32;
-            let above = s >= t;
-            let bit = if above ^ self.invert { 255 } else { 0 };
-            out[i] = bit;
-        }
-        Ok(VideoFrame {
-            pts: input.pts,
-            planes: vec![VideoPlane {
-                stride: w,
-                data: out,
-            }],
+        local_threshold(input, params, self.radius, self.invert, |mean, sigma, _| {
+            mean + f64::from(self.k) * sigma
         })
     }
+}
+
+/// Luma extraction and population standard deviation for local masks.
+/// The last argument to `threshold` is nominal white in the working depth.
+pub(super) fn local_threshold(
+    input: &VideoFrame,
+    params: VideoStreamParams,
+    radius: u32,
+    invert: bool,
+    threshold: impl Fn(f64, f64, f64) -> f64,
+) -> Result<VideoFrame, Error> {
+    let w = params.width as usize;
+    if w == 0 || params.height == 0 {
+        return Err(Error::invalid(
+            "local threshold requires positive dimensions",
+        ));
+    }
+    let area = (2.0 * f64::from(radius) + 1.0).powi(2);
+    let test = |v: f64, [sum, squares]: [f64; 2], white| {
+        let mean = sum / area;
+        let variance = (squares / area - mean * mean).max(0.0);
+        (v >= threshold(mean, variance.sqrt(), white)) ^ invert
+    };
+    if crate::deep::is_float(params.format) {
+        return crate::deep::run(input, params, |img| {
+            let luma = crate::local_stats::float_luma(img, [0.25, 0.5, 0.25]);
+            let mut data = Vec::with_capacity(luma.len());
+            crate::local_stats::float_windows(&luma, w, radius, |v, sums| {
+                data.push(if test(f64::from(v), sums, 1.0) {
+                    1.0
+                } else {
+                    0.0
+                });
+            });
+            crate::deep::FloatImage::from_samples(params.width, params.height, 1, data)
+        });
+    }
+    if !is_supported_format(params.format) {
+        return Err(Error::unsupported(format!(
+            "local threshold: unsupported format {:?}",
+            params.format
+        )));
+    }
+    let luma = build_luma_plane(input, params)?;
+    let mut data = Vec::with_capacity(luma.len());
+    crate::local_stats::windows(&luma, w, radius, moments, |v, sums| {
+        data.push(if test(f64::from(v), sums, 255.0) {
+            255
+        } else {
+            0
+        });
+    });
+    Ok(VideoFrame {
+        pts: input.pts,
+        planes: vec![VideoPlane { stride: w, data }],
+    })
+}
+
+fn moments(v: impl Into<f64>) -> [f64; 2] {
+    let x = v.into();
+    [x, x * x]
 }
 
 #[cfg(test)]
@@ -481,18 +398,17 @@ mod tests {
         let w = 11usize;
         let h = 9usize;
         let pat: Vec<u8> = (0..w * h).map(|i| ((i * 17) % 256) as u8).collect();
-        for radius in [0usize, 1, 2, 3, 5] {
-            let pat_i: Vec<i64> = pat.iter().map(|&v| v as i64).collect();
-            let pat_sq: Vec<i64> = pat.iter().map(|&v| (v as i64) * (v as i64)).collect();
-            let sum = box_sum_i64(&pat_i, w, h, radius);
-            let sq = box_sum_i64(&pat_sq, w, h, radius);
+        for radius in [0usize, 1, 2, 3, 5, 9, 11, 17] {
+            let mut sums = Vec::new();
+            crate::local_stats::windows(&pat, w, radius as u32, moments, |_, pair| sums.push(pair));
+            assert_eq!(sums.len(), w * h);
             // Brute-force reference.
             let (m_ref, s_ref) = brute_mean_sigma(&pat, w, h, radius);
             let win = (2 * radius + 1) as f64;
             let area = win * win;
             for i in 0..w * h {
-                let m = sum[i] as f64 / area;
-                let v = (sq[i] as f64 / area - m * m).max(0.0);
+                let m = sums[i][0] / area;
+                let v = (sums[i][1] / area - m * m).max(0.0);
                 let sig = v.sqrt();
                 assert!(
                     (m - m_ref[i]).abs() < 1e-9,

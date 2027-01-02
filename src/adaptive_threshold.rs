@@ -1,4 +1,4 @@
-//! Local-mean-based adaptive threshold (documented `-thresh local` CLI).
+//! Local-mean-based adaptive threshold.
 //!
 //! For each sample, compare it against the mean of its `(2*radius+1)²`
 //! local neighbourhood. If the sample is brighter than the local mean
@@ -12,7 +12,10 @@
 //! regions to all-white. The local mean tracks the lighting and keeps
 //! the binarisation consistent across the frame.
 //!
-//! Output is always `Gray8` regardless of input. For `Rgb24` / `Rgba`
+//! Output is `Gray8` for byte samples or `GrayF32Le` for float samples.
+//! Float samples use an unrounded mean and
+//! an offset in units of 1/255.
+//! For `Rgb24` / `Rgba`
 //! we collapse to a Rec. 601 luma proxy first; for planar YUV we use
 //! plane 0 (the existing luma plane). YUV `Yuv420P` etc. work
 //! directly.
@@ -115,52 +118,38 @@ fn to_luma(input: &VideoFrame, w: usize, h: usize, format: PixelFormat) -> Resul
     }
 }
 
-/// Compute a per-pixel local mean using a box filter with edge clamp.
-fn local_mean(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u16> {
-    let mut out = vec![0u16; w * h];
-    if radius == 0 {
-        for (i, &v) in src.iter().enumerate() {
-            out[i] = v as u16;
-        }
-        return out;
-    }
-    // Horizontal pass into a u32 accumulator buffer.
-    let mut horiz = vec![0u32; w * h];
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let mut sum: u32 = 0;
-        for &v in row.iter().take(radius.min(w - 1) + 1) {
-            sum += v as u32;
-        }
-        // Pre-pad the left side (clamp duplicates row[0]).
-        sum += (row[0] as u32) * (radius as u32);
-        for x in 0..w {
-            // For x = 0..w-1, sum represents the window
-            // [max(0, x - radius), min(w-1, x + radius)] with
-            // out-of-bounds taps replaced by the nearest edge sample.
-            horiz[y * w + x] = sum;
-            // Advance window: add the sample entering on the right,
-            // subtract the sample leaving on the left.
-            let add_x = (x + radius + 1).min(w - 1);
-            let drop_x = x.saturating_sub(radius);
-            sum = sum + row[add_x] as u32 - row[drop_x] as u32;
-        }
-    }
-    // Vertical pass over `horiz`.
-    let win = 2 * radius + 1;
-    for x in 0..w {
-        let mut sum: u32 = 0;
-        for y in 0..=radius.min(h - 1) {
-            sum += horiz[y * w + x];
-        }
-        sum += horiz[x] * (radius as u32);
-        for y in 0..h {
-            let mean = (sum + (win * win / 2) as u32) / (win * win) as u32;
-            out[y * w + x] = mean.min(255) as u16;
-            let add_y = (y + radius + 1).min(h - 1);
-            let drop_y = y.saturating_sub(radius);
-            sum = sum + horiz[add_y * w + x] - horiz[drop_y * w + x];
-        }
+/// Compare to the rounded mean without a division per pixel. Since the
+/// area is odd, rounding the mean down to a given value is equivalent
+/// to allowing at most floor(area / 2) extra units in the sum.
+fn threshold(luma: &[u8], width: usize, radius: u32, offset: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(luma.len());
+    let area = (2 * i128::from(radius) + 1).pow(2);
+    // A difference between byte samples never exceeds 255.
+    let offset = offset.clamp(-256, 256);
+    if let Ok(area) = i64::try_from(area)
+        && area <= i64::MAX / 512
+    {
+        crate::local_stats::windows(
+            luma,
+            width,
+            radius,
+            |v| [i64::from(v)],
+            |v, [sum]| {
+                let limit = (i64::from(v) - i64::from(offset)) * area + area / 2;
+                out.push(if sum <= limit { 255 } else { 0 });
+            },
+        );
+    } else {
+        crate::local_stats::windows(
+            luma,
+            width,
+            radius,
+            |v| [i128::from(v)],
+            |v, [sum]| {
+                let limit = (i128::from(v) - i128::from(offset)) * area + area / 2;
+                out.push(if sum <= limit { 255 } else { 0 });
+            },
+        );
     }
     out
 }
@@ -170,7 +159,7 @@ impl PixelFilter for AdaptiveThreshold {
         crate::layout::CLASSIC_DEEP
     }
 
-    /// Collapses every input to a single-plane `Gray8` picture.
+    /// A single grey plane in the working depth.
     fn output_format(&self, input: oxideav_core::PixelFormat) -> oxideav_core::PixelFormat {
         if crate::deep::is_float(input) {
             oxideav_core::PixelFormat::GrayF32Le
@@ -184,38 +173,6 @@ impl PixelFilter for AdaptiveThreshold {
         input: &VideoFrame,
         params: VideoStreamParams,
     ) -> Result<VideoFrame, Error> {
-        if crate::deep::is_float(params.format) {
-            let (radius, offset) = (self.radius as usize, self.offset as f32 / 255.0);
-            return crate::deep::run(input, params, |img| {
-                // Luma with the 8-bit path's (77, 150, 29) / 256 weights.
-                let ch = img.channels();
-                let cc = img.color_channels();
-                let luma: Vec<f32> = img
-                    .samples()
-                    .chunks_exact(ch)
-                    .map(|px| {
-                        if cc >= 3 {
-                            (77.0 * px[0] + 150.0 * px[1] + 29.0 * px[2]) / 256.0
-                        } else {
-                            px[0]
-                        }
-                    })
-                    .collect();
-                let grey =
-                    crate::deep::FloatImage::from_samples(img.width(), img.height(), 1, luma)?;
-                let n = ((2 * radius + 1) * (2 * radius + 1)) as f32;
-                let mean = crate::deep::neighbourhood(&grey, radius, radius, |w| {
-                    w.iter().sum::<f32>() / n
-                });
-                let data = grey
-                    .samples()
-                    .iter()
-                    .zip(mean.samples())
-                    .map(|(&s, &m)| if s >= m + offset { 1.0 } else { 0.0 })
-                    .collect();
-                crate::deep::FloatImage::from_samples(grey.width(), grey.height(), 1, data)
-            });
-        }
         let w = params.width as usize;
         let h = params.height as usize;
         if w == 0 || h == 0 {
@@ -223,14 +180,27 @@ impl PixelFilter for AdaptiveThreshold {
                 "oxideav-image-filter: AdaptiveThreshold requires positive width and height",
             ));
         }
-        let luma = to_luma(input, w, h, params.format)?;
-        let mean = local_mean(&luma, w, h, self.radius as usize);
-        let mut out = vec![0u8; w * h];
-        for i in 0..w * h {
-            let s = luma[i] as i32;
-            let m = mean[i] as i32 + self.offset;
-            out[i] = if s >= m { 255 } else { 0 };
+        if crate::deep::is_float(params.format) {
+            let offset = f64::from(self.offset) / 255.0;
+            return crate::deep::run(input, params, |img| {
+                let luma = crate::local_stats::float_luma(
+                    img,
+                    [77.0 / 256.0, 150.0 / 256.0, 29.0 / 256.0],
+                );
+                let area = (2.0 * f64::from(self.radius) + 1.0).powi(2);
+                let mut data = Vec::with_capacity(luma.len());
+                crate::local_stats::float_windows(&luma, w, self.radius, |v, [sum, _]| {
+                    data.push(if f64::from(v) >= sum / area + offset {
+                        1.0
+                    } else {
+                        0.0
+                    });
+                });
+                crate::deep::FloatImage::from_samples(params.width, params.height, 1, data)
+            });
         }
+        let luma = to_luma(input, w, h, params.format)?;
+        let out = threshold(&luma, w, self.radius, self.offset);
         Ok(VideoFrame {
             pts: input.pts,
             planes: vec![VideoPlane {
@@ -362,5 +332,79 @@ mod tests {
         // Single-plane Gray8 output regardless of input.
         assert_eq!(out.planes.len(), 1);
         assert_eq!(out.planes[0].data.len(), 16);
+    }
+
+    #[test]
+    fn replicated_edges_and_rounded_mean_match_direct_windows() {
+        for (w, h) in [(1usize, 1usize), (1, 5), (3, 1), (4, 5), (7, 4)] {
+            let src: Vec<_> = (0..w * h).map(|i| (i * 137 + 53) as u8).collect();
+            for radius in 0..=9 {
+                let r = radius as isize;
+                let area = (2 * r + 1).pow(2);
+                for offset in [-17, 0, 1, 30] {
+                    let result = threshold(&src, w, radius, offset);
+                    for i in 0..w * h {
+                        let mut sum = 0;
+                        for dy in -r..=r {
+                            let y = (i / w).saturating_add_signed(dy).min(h - 1);
+                            for dx in -r..=r {
+                                let x = (i % w).saturating_add_signed(dx).min(w - 1);
+                                sum += src[y * w + x] as isize;
+                            }
+                        }
+                        let pass = src[i] as isize >= (sum + area / 2) / area + offset as isize;
+                        assert_eq!(result[i], if pass { 255 } else { 0 }, "{w}x{h} i={i} r={r}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_windows_and_offsets_never_wrap() {
+        let src = [0, 255, 127, 128];
+        for r in [4096, u32::MAX] {
+            // The extra left-column tap at x=0 brings the mean just
+            // below 127.5, so the rounded cutoff at (0,1) is 127.
+            assert_eq!(threshold(&src, 2, r, 0), [0, 255, 255, 255]);
+            assert_eq!(threshold(&src, 2, r, 1), [0, 255, 0, 0]);
+            assert_eq!(threshold(&src, 2, r, i32::MAX), [0; 4]);
+            assert_eq!(threshold(&src, 2, r, i32::MIN), [255; 4]);
+            assert_eq!(threshold(&[212], 1, r, 1), [0]);
+        }
+    }
+
+    #[test]
+    fn float_windows_keep_fractional_means_and_infinite_mean() {
+        let params = VideoStreamParams {
+            width: 3,
+            height: 1,
+            format: PixelFormat::GrayF32Le,
+        };
+        let input = |mid| {
+            crate::deep::FloatImage::from_samples(3, 1, 1, vec![0.25, mid, 0.75])
+                .unwrap()
+                .into_frame(Some(77))
+        };
+        for filter in [
+            Box::new(AdaptiveThreshold::new(9, 0)) as Box<dyn ImageFilter>,
+            Box::new(crate::Niblack::new().with_radius(9).with_k(0.0)),
+        ] {
+            let result = filter.apply(&input(0.4999), params).unwrap();
+            assert_eq!(result.pts, Some(77));
+            assert_eq!(
+                crate::deep::FloatImage::from_frame(&result, params)
+                    .unwrap()
+                    .samples(),
+                &[0., 0., 1.]
+            );
+            let infinite = filter.apply(&input(f32::INFINITY), params).unwrap();
+            assert_eq!(
+                crate::deep::FloatImage::from_frame(&infinite, params)
+                    .unwrap()
+                    .samples(),
+                &[0., 1., 0.]
+            );
+        }
     }
 }
