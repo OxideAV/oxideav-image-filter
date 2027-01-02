@@ -183,9 +183,9 @@ pub(crate) fn apply_single<F: PixelFilter + ?Sized>(
 ) -> Result<VideoFrame, Error> {
     let route = route_single(f, params.format)?;
     layout::validate_frame(input, params, short_name::<F>())?;
-    let pixels = side_channels::image_only(input);
     match route {
         Route::Native => {
+            let pixels = side_channels::image_only(input);
             let mut out = f.apply_pixels(&pixels, params)?;
             side_channels::carry(
                 input,
@@ -195,7 +195,7 @@ pub(crate) fn apply_single<F: PixelFilter + ?Sized>(
             );
             Ok(out)
         }
-        Route::Palette => apply_palette(f, input, &pixels, params),
+        Route::Palette => apply_palette(f, input, &side_channels::image_only(input), params),
         Route::Hop { via, back } => apply_hop(f, input, params, via, back),
     }
 }
@@ -309,7 +309,7 @@ fn apply_hop<F: PixelFilter + ?Sized>(
         Some(ch) => widen_words(input, params.width as usize, params.height as usize, ch),
         None => {
             let hopped = convert_with(input, info, via, &opts, &ctx)?;
-            side_channels::image_only(&hopped).into_owned()
+            side_channels::into_image_only(hopped)
         }
     };
     let via_params = VideoStreamParams {
@@ -334,7 +334,7 @@ fn apply_hop<F: PixelFilter + ?Sized>(
                     &opts,
                     &ctx,
                 )?;
-                side_channels::image_only(&returned).into_owned()
+                side_channels::into_image_only(returned)
             }
         }
     } else {
@@ -494,7 +494,7 @@ pub(crate) fn apply_pair<F: TwoInputPixelFilter + ?Sized>(
         let ctx = ConvertContext::new().with_signal(frame.color_signal().unwrap_or_default());
         let info = FrameInfo::new(p.format, p.width, p.height);
         let hopped = convert_with(frame, info, via, &opts, &ctx)?;
-        Ok(side_channels::image_only(&hopped).into_owned())
+        Ok(side_channels::into_image_only(hopped))
     };
     let src_hopped = hop_in(src, params)?;
     let dst_hopped = hop_in(dst, dst_params)?;
@@ -520,7 +520,7 @@ pub(crate) fn apply_pair<F: TwoInputPixelFilter + ?Sized>(
                 &opts,
                 &ctx,
             )?;
-            side_channels::image_only(&returned).into_owned()
+            side_channels::into_image_only(returned)
         }
     } else {
         filtered

@@ -42,6 +42,12 @@ pub fn image_only(frame: &VideoFrame) -> Cow<'_, VideoFrame> {
     }
 }
 
+/// Strip trailing records from a conversion result, retaining its pixel buffers.
+pub(crate) fn into_image_only(mut frame: VideoFrame) -> VideoFrame {
+    frame.planes.truncate(frame.image_plane_count());
+    frame
+}
+
 /// `true` when `frame` ends with at least one side-channel record.
 pub fn has_side_channels(frame: &VideoFrame) -> bool {
     frame.image_plane_count() != frame.planes.len()
@@ -107,6 +113,20 @@ mod tests {
         let clean = image_only(&stripped);
         assert!(matches!(clean, Cow::Borrowed(_)));
         assert!(!has_side_channels(&stripped));
+    }
+
+    #[test]
+    fn strip_owned_preserves_image_storage_with_and_without_records() {
+        let frame = gray_with_records();
+        let data = frame.planes[0].data.as_ptr();
+        let planes = frame.planes.as_ptr();
+        let stripped = into_image_only(frame);
+        assert_eq!(stripped.planes.len(), 1);
+        assert_eq!(stripped.pts, Some(3));
+        assert_eq!(stripped.planes[0].data.as_ptr(), data);
+        let clean = into_image_only(stripped);
+        assert_eq!(clean.planes.as_ptr(), planes);
+        assert_eq!(clean.planes[0].data.as_ptr(), data);
     }
 
     #[test]
