@@ -462,6 +462,8 @@
 //!
 //! r205 additions:
 //!
+//! - [`Sauvola`] adapts a document mask to local brightness and
+//!   contrast. It supports byte and float luma and inverted masks.
 //! - [`Niblack`] — Niblack 1986 adaptive local-statistics
 //!   threshold. For each pixel computes the mean `μ(x, y)` and standard
 //!   deviation `σ(x, y)` of the `(2·radius + 1)²` neighbourhood, then
@@ -823,6 +825,7 @@ pub mod roll;
 pub mod rotate;
 mod route;
 pub mod sample;
+pub mod sauvola;
 pub mod scharr;
 pub mod screens;
 pub mod segment;
@@ -1018,6 +1021,7 @@ pub use roberts::{Roberts, RobertsMagnitude};
 pub use roll::Roll;
 pub use rotate::Rotate;
 pub use sample::{Sample, Scale};
+pub use sauvola::Sauvola;
 pub use scharr::{Scharr, ScharrMagnitude};
 pub use selective_color::{BandAdjust, HueBand, SelectiveColor};
 pub use sepia::Sepia;

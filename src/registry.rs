@@ -357,6 +357,7 @@ fn register_into(outer: &mut dyn FnMut(&str, oxideav_core::FilterFactory)) {
     // same factory.
     sink("niblack", Box::new(make_niblack));
     sink("niblack-threshold", Box::new(make_niblack));
+    sink("sauvola", Box::new(make_sauvola));
 
     // r209 factory: exact-Euclidean Distance Transform
     // (Felzenszwalb–Huttenlocher 2012, separable lower-envelope of
@@ -6216,6 +6217,40 @@ fn make_gabor(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilte
     )))
 }
 
+fn make_sauvola(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilter>> {
+    let mut f = crate::Sauvola::new();
+    if let Some(r) = params.get("radius") {
+        f.radius = r
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| Error::invalid("sauvola: expected a nonnegative u32 radius"))?;
+    }
+    if let Some(k) = params.get("k") {
+        f.k = k
+            .as_f64()
+            .ok_or_else(|| Error::invalid("sauvola: expected numeric k"))? as f32;
+    }
+    if let Some(range) = params.get("range") {
+        f.range = range
+            .as_f64()
+            .ok_or_else(|| Error::invalid("sauvola: expected numeric range"))?
+            as f32;
+    }
+    if let Some(invert) = params.get("invert") {
+        f.invert = invert
+            .as_bool()
+            .ok_or_else(|| Error::invalid("sauvola: expected boolean invert"))?;
+    }
+    f.validate()?;
+    let input = video_in_port(inputs);
+    let output = passthrough_out_port(&input);
+    Ok(Box::new(ImageFilterAdapter::new(
+        Box::new(f),
+        input,
+        output,
+    )))
+}
+
 fn make_niblack(params: &Value, inputs: &[PortSpec]) -> Result<Box<dyn StreamFilter>> {
     use crate::Niblack;
     let p = params.as_object();
@@ -7371,6 +7406,7 @@ mod tests {
             // threshold + spelling alias).
             "niblack",
             "niblack-threshold",
+            "sauvola",
             // r209 additions (exact-Euclidean Distance Transform —
             // Felzenszwalb–Huttenlocher 2012, three aliases).
             "euclidean-distance-transform",
@@ -12250,6 +12286,29 @@ mod tests {
                 .make("gabor", &json!({"gamma": -0.5}), &inputs)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sauvola_factory_validates_and_inverts_mask() {
+        let c = ctx();
+        let inputs = [gray_in_port(4, 4)];
+        let make = |params: Value| c.filters.make("sauvola", &params, &inputs);
+        let f = make(json!({"radius":1,"k":0.25,"range":120,"invert":true})).unwrap();
+        let mask = run_one(f, gray_4x4(|x, y| if x == y { 0 } else { 180 }));
+        assert_eq!(
+            mask.planes[0].data,
+            [255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255]
+        );
+        for bad in [
+            json!({"radius":-1}),
+            json!({"k":1e60}),
+            json!({"range":0}),
+            json!({"invert":0}),
+            json!({"k":false}),
+            json!({"range":null}),
+        ] {
+            assert!(make(bad).is_err());
+        }
     }
 
     #[test]
