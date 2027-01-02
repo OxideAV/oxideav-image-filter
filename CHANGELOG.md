@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10](https://github.com/OxideAV/oxideav-image-filter/compare/v0.1.9...v0.1.10) - 2027-01-02
+
+### Added
+
+- add Sauvola document binarization for byte and deep layouts
+
+### Fixed
+
+- replicate both edges in local thresholds and stream window sums by row
+
+### Other
+
+- keep converted pixel buffers when stripping frame metadata
+
 ## [0.1.9](https://github.com/OxideAV/oxideav-image-filter/compare/v0.1.8...v0.1.9) - 2027-01-01
 
 ### Added
